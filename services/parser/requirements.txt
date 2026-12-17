@@ -1,0 +1,5 @@
+# Standalone demo parser deps. Install with:
+#   python -m venv .venv
+#   .venv\Scripts\python -m pip install -r services/parser/requirements.txt
+demoparser2>=0.30
+pandas>=2.0
