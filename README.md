@@ -71,8 +71,9 @@ for a single demo), and `--json out.json` to dump everything as JSON.
 | Flash blinds | `player_blind`, matched to its flash by entity id + tick — who was blinded, for how long, and whether they were an enemy, a teammate or the thrower |
 | Kills | `player_death` — attacker/victim + sides, weapon, headshot |
 | Team buy | each side's money, money spent and equipment value during buy time → **pistol / eco / half buy / force buy / full buy** (see below) |
-| CT stacks | 4+ living CTs in one map area (A, B, Outside, …) for 10s+, with who stacked, where, what they held, and whether it formed before the exec, after it, or after the plant |
+| CT stacks | 4+ living CTs in one map area (A, B, Outside, …) for 10s+ (and no T contact in the first 45s), with who stacked, where, what they held, and whether it formed before the exec, after it, or after the plant |
 | CT retakes | after each plant: which CTs went for the bomb, from where, with what odds, defuse attempts (`bomb_begindefuse`), and how it ended — or that they saved |
+| T takes | T utility thrown at a take zone (e.g. Ramp on de_nuke), or the Ts controlling the zone by fights: 2+ T grenades in the zone in the first 45s, or 2+ living Ts in it with no CT for 5+ seconds in a row — the area is denied to the CTs |
 
 Positions are raw Hammer units (Z is vertical).
 
@@ -106,7 +107,11 @@ of it. Each stack records its start, end, size, who stacked (median position,
 callout, the gun they held and their equipment value when it formed, picked-up
 guns included), and when it formed: before the T exec, after it, or after the
 plant. Tunable: `STACK_MIN_PLAYERS`, `STACK_MIN_SECONDS`, `STACK_GAP`,
-`STACK_HZ`.
+`STACK_HZ`. A stack is dropped when the Ts were on the stackers in the first
+45 seconds of the round — shooting them (damage or a kill) or throwing a
+flash, HE or molotov within 500 units of a stacker — during the part of the
+stack that falls in that window; stacks contested only after 45 s (or never)
+stay. Tunable: `STACK_CONTACT_WINDOW`, `STACK_CONTACT_UTIL_RANGE`.
 
 ### CT retakes
 
@@ -163,6 +168,11 @@ grid, and reports two things per team/map/side:
 - **CT retakes** — every retake per bomb site, with outcomes, odds, where the
   CTs came from, how often they went in together, repeated CT utility, each
   round's retake, and the rounds they saved instead. No support threshold.
+- **T takes** — every take of a map area (e.g. Ramp on de_nuke): 2+ T
+  grenades in the zone in the first 45s, or the Ts holding the zone by
+  fights (2+ living Ts in it with no CT for 5+ seconds in a row, within the
+  first 45s), grouped by team and area, with the rounds and types thrown. No
+  support threshold; takes are attributed by team, never by side.
 
 The team that appears in the most demos is flagged as the likely target (your
 opponent collection should be many matches of one team). `support` always
@@ -222,8 +232,12 @@ consistent utility throw as a dot on the map:
   clicked from (that grenade and its thrower are ringed in white). Keys:
   space, ←/→, Esc to go back to the map. What the replay draws:
   - **Kill feed:** the kills of the last 6 seconds (at most 5), at the tick
-    they happened (`◎` = headshot). It follows the timeline: jump back with
-    −5s or the slider and kills that haven't happened yet disappear.
+    they happened. Each entry is a small card showing both players (attacker
+    and victim, colored by side), the weapon as an SVG icon (fallback word for
+    world deaths) and the kill type — `Headshot` / `Bomb kill` / `World death` /
+    `Kill`. The highlighted entry (a member of your team dying) keeps its red
+    outline. It follows the timeline: jump back with −5s or the slider and
+    kills that haven't happened yet disappear.
   - **Gunshots:** a tracer for every shot, from the shooter's eye along
     their aim (red when it hit someone, and then it ends on them). Demos
     have no impact points, so a miss is drawn 1400 units long
@@ -238,10 +252,15 @@ consistent utility throw as a dot on the map:
     1.4s, like in the game. An HE that goes off in or next to the cloud
     blows a round hole (about 170 units) around where it went off. The hole
     stays open for about a second, then the smoke rolls back in by about
-    3.2s.
-  - **Molotovs:** the fire spreads out from where it landed over 2.5s and
-    flickers, with the same time-left ring. The spread is an animation: the
-    demo parser can't read the individual fire cells.
+    3.2s. The cloud is blue-grey for a CT-bought smoke and dusty brown for
+    a T-bought one (by the original owner, not the thrower) and fades to
+    grey as it dies.
+  - **Molotovs:** the fire floods the open floor around where it landed up to
+    the walls (same Dijkstra fill as smokes), blooming along the floor over a
+    couple of seconds, with a blue rim at the base and a white-blue pop flash
+    for incendiary grenades, and an orange/yellow violent flicker with a
+    glass-shatter pop for molotovs (the grenade in the thrower's hand decides,
+    read from the demo). The seconds-left text shows in the middle.
   - **Flashes:** a white burst, a dotted ring out to the farthest player it
     blinded, and a line to each blinded player with how long (yellow enemy,
     red teammate, grey self). Blinded players turn white and count down
@@ -253,6 +272,14 @@ consistent utility throw as a dot on the map:
     goes to each player it hurt, with the damage. Walls block HE damage, and
     the radar can't show that, so the lines to the players it hurt are the
     real answer. HE spots in the consistency view use the same falloff shading.
+
+  - **What they're holding:** above each player, small SVG icons for the active
+    item in hand (gun, knife or utility) plus the remaining utility counts in
+    their pocket (e.g. an AK-47 icon followed by a HE and Flashbang icon with
+    `x2`/`x1` count labels). Shown while alive; hidden once dead. Items without
+    an SVG fall back to plain text. The roster chips in the top right show the
+    same active item as an icon next to the HP number (with a blind-countdown
+    prefix when blinded, and `dead` once killed); world deaths keep their word.
 
   Players are sampled 4× a second (`REPLAY_HZ` in
   `parse_demo.py`) and smoothly interpolated. Replays add a few MB to the

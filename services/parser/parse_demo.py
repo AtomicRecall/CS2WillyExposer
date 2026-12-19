@@ -86,6 +86,26 @@ def area_of_place(map_name: Optional[str], place: Optional[str]) -> Optional[str
     return MAP_AREAS.get(map_name or "", {}).get(place, place)
 
 
+# Takes: T utility thrown to deny a map area to the CTs. A zone is
+# (x, y, radius_xy, z_min, z_max): a point inside the circle (and within the
+# height band) is "in" the zone. de_nuke's Ramp.
+MAP_TAKES: dict[str, dict[str, tuple[float, float, float, float, float]]] = {
+    "de_nuke": {"Ramp": (655.0, 240.0, 450.0, -660.0, -330.0)},
+}
+TAKE_MIN_UTIL = 2     # T grenades landing in the zone to count as an attempt
+TAKE_WINDOW = 45.0    # seconds after freeze end: a take is an early-round action
+TAKE_HOLD_TS = 2      # living Ts in the zone with no CT in it
+TAKE_HOLD_SECONDS = 5.0  # that long in a row = the Ts control the zone
+
+
+def take_zone_of(map_name: Optional[str], x: float, y: float, z: float) -> Optional[str]:
+    """The zone name whose circle holds (x, y, z), or None."""
+    for zone, (zx, zy, radius, z_min, z_max) in MAP_TAKES.get(map_name or "", {}).items():
+        if z_min <= z <= z_max and math.hypot(x - zx, y - zy) <= radius:
+            return zone
+    return None
+
+
 def _pick(row: pd.Series, candidates: tuple[str, ...]) -> Any:
     """Return the first present, non-null value among candidate column names."""
     for name in candidates:
@@ -120,6 +140,10 @@ class UtilEvent:
     # inferno_expire), e.g. early when an HE clears a smoke or a smoke puts out a fire.
     end_tick: Optional[int] = None
     end_time: Optional[float] = None
+    # Smokes: "T"/"CT" side of the player who bought it (original owner) at release; None if unknown.
+    owner_side: Optional[str] = None
+    # Fires: "incendiary" | "molotov" (weapon in hand at release); None if unknown.
+    fire_kind: Optional[str] = None
 
 
 # Events that end a lingering grenade, by util type (matched on entityid).
@@ -267,6 +291,13 @@ class KillEvent:
     victim_side: Optional[str]
     weapon: Optional[str]
     headshot: Optional[bool]
+    noscope: Optional[bool] = None
+    thrusmoke: Optional[bool] = None
+    attacker_blind: Optional[bool] = None
+    penetrated: Optional[bool] = None
+    attacker_in_air: Optional[bool] = None
+    dominated: Optional[bool] = None
+    revenge: Optional[bool] = None
 
 
 @dataclass
@@ -320,6 +351,23 @@ class BombEvent:
 
 
 @dataclass
+class TakeEvent:
+    """A T-side take of a zone: TAKE_MIN_UTIL+ T grenades in it, or the Ts
+    control it (see _find_hold_takes)."""
+    area: str  # the zone name (e.g. "Ramp")
+    time: float  # seconds after freeze end: the first qualifying grenade
+    util: int  # count of qualifying grenades
+    types: list[str]  # the util types thrown
+    throwers: list[str]  # who threw them
+    entered: bool  # a living T was in the zone within 10s of the take time
+    held: bool  # the control rule passed (see _find_hold_takes)
+    hold_start: Optional[float] = None  # seconds into the round the control run began
+    hold_time: float = 0.0  # control run length, s
+    holders: list[str] = field(default_factory=list)  # T names in the zone during the run
+    ct_kills: int = 0  # CTs who died in the zone from freeze end to run end
+
+
+@dataclass
 class StackEvent:
     """CT players stacked in one area: STACK_MIN_PLAYERS+ living CTs in the
     same map area (MAP_AREAS) for STACK_MIN_SECONDS+. See _find_stacks."""
@@ -331,7 +379,7 @@ class StackEvent:
     end_time: float
     duration: float
     size: int  # most players in the area at once
-    phase: str  # "before exec" | "after exec" | "after plant", by when the stack formed
+    phase: str  # "before exec" | "after plant", by when the stack formed ("after exec" ones are dropped)
     # Who stacked (in the area for at least half the stack), where they stood
     # (median position, most common callout) and what they held when it formed:
     # {name, steamid, x, y, z, place, weapon, equip}
@@ -412,6 +460,8 @@ class RoundInfo:
     economy: dict[str, dict[str, Any]] = field(default_factory=dict)
     # CT stacks this round (see _find_stacks), in order.
     ct_stacks: list[StackEvent] = field(default_factory=list)
+    # T-side takes this round (see _find_takes), in order.
+    takes: list[TakeEvent] = field(default_factory=list)
     # What the CTs did after the plant (see _find_retakes); None with no plant
     # or no CT alive at it.
     retake: Optional[RetakeEvent] = None
@@ -670,6 +720,39 @@ def parse_demo(demo_path: str | Path, skip_warmup: int = 2, replay: bool = False
             if ev.throw_pos is None and ev.trajectory:
                 ev.throw_pos = list(ev.trajectory[0])  # fall back to the release point
 
+    # Smoke colour follows the original owner (buyer): sample the thrower just before release.
+    # Fires also carry which grenade it was (incendiary vs molotov), same batched query.
+    held = [(e, sid) for e, sid in need_pos if e.type in ("smoke", "molotov") and e.throw_tick is not None]
+    if held:
+        back = (1, 4, 16, 32)
+        try:
+            own_df = parser.parse_ticks(
+                ["active_weapon_original_owner", "active_weapon_name", "team_num"],
+                ticks=sorted({e.throw_tick - d for e, _ in held for d in back if e.throw_tick - d > 0}))
+            rows = {(int(t), str(s)): (str(o) if o is not None else None, str(w), tn)
+                    for t, s, o, w, tn in own_df[["tick", "steamid", "active_weapon_original_owner",
+                                                  "active_weapon_name", "team_num"]].itertuples(index=False)}
+        except Exception:
+            rows = {}
+        for ev, sid in held:
+            for d in back:
+                hit = rows.get((ev.throw_tick - d, str(sid)))
+                if not hit:
+                    continue
+                wname = hit[1].lower()
+                if ev.type == "smoke":
+                    if "smoke" in wname and hit[0] and hit[0] not in ("nan", "None", "0"):
+                        owner = rows.get((ev.throw_tick - d, hit[0]))
+                        tn = owner[2] if owner else None
+                        ev.owner_side = "T" if tn == 2 else "CT" if tn == 3 else None
+                        break
+                elif "incend" in wname:
+                    ev.fire_kind = "incendiary"
+                    break
+                elif "molotov" in wname:
+                    ev.fire_kind = "molotov"
+                    break
+
     # --- Bomb plants (with A/B classification by plant position) ---
     if not available_events or BOMB_PLANTED_EVENT in available_events:
         df = _safe_parse_event(parser, BOMB_PLANTED_EVENT)
@@ -740,6 +823,13 @@ def parse_demo(demo_path: str | Path, skip_warmup: int = 2, replay: bool = False
                         victim_side=_side_of(row, "user"),
                         weapon=_pick(row, ("weapon",)),
                         headshot=_as_bool(_pick(row, ("headshot",))),
+                        noscope=_as_bool(_pick(row, ("noscope",))),
+                        thrusmoke=_as_bool(_pick(row, ("thrusmoke",))),
+                        attacker_blind=_as_bool(_pick(row, ("attackerblind",))),
+                        penetrated=_as_bool(_pick(row, ("penetrated",))),
+                        attacker_in_air=_as_bool(_pick(row, ("attackerinair",))),
+                        dominated=_as_bool(_pick(row, ("dominated",))),
+                        revenge=_as_bool(_pick(row, ("revenge",))),
                     )
                 )
 
@@ -821,6 +911,7 @@ def parse_demo(demo_path: str | Path, skip_warmup: int = 2, replay: bool = False
     _sample_players(parser, kept, tickrate)
     _team_economy(parser, kept, tickrate)
     sampled = _sample_frames(parser, kept, tickrate)
+    _find_hold_takes(kept, map_name, sampled)
     _find_stacks(parser, kept, tickrate, map_name, sampled)
     _find_retakes(parser, kept, tickrate, map_name, sampled, available_events)
     if replay:
@@ -989,6 +1080,153 @@ EXEC_EARLIEST = 15.0
 EXEC_SITE_RANGE = 1800.0  # unplanted execs: utility this close to a site counts as hitting it
 
 
+def _find_takes(
+    rounds: list["RoundInfo"],
+    map_name: Optional[str],
+    tickrate: float,
+    side_of: dict,
+) -> None:
+    """Fill r.takes for each round: T-side area grabs.
+
+    A take is TAKE_MIN_UTIL+ T grenades landing in the same take zone within
+    TAKE_WINDOW seconds of freeze end. No extra tick queries: it reuses the
+    same T-util filter as _exec_moments.
+    """
+    for r in rounds:
+        t_util = [
+            u for u in r.util
+            if u.tick is not None and u.thrower_steamid
+            and side_of.get((r.freeze_end_tick, str(u.thrower_steamid))) == 2
+        ]
+        by_zone: dict[str, list[UtilEvent]] = {}
+        for u in t_util:
+            if u.time_in_round is None or u.time_in_round > TAKE_WINDOW:
+                continue
+            if None in (u.x, u.y, u.z):
+                continue
+            zone = take_zone_of(map_name, u.x, u.y, u.z)
+            if zone is not None:
+                by_zone.setdefault(zone, []).append(u)
+        takes: list[TakeEvent] = []
+        for zone, utils in by_zone.items():
+            if len(utils) < TAKE_MIN_UTIL:
+                continue
+            utils.sort(key=lambda u: u.time_in_round)
+            takes.append(TakeEvent(
+                area=zone,
+                time=utils[0].time_in_round,
+                util=len(utils),
+                types=sorted({u.type for u in utils}),
+                throwers=sorted({u.thrower for u in utils if u.thrower}),
+                entered=False,
+                held=False,
+            ))
+        r.takes = takes
+
+
+def _find_hold_takes(
+    rounds: list["RoundInfo"],
+    map_name: Optional[str],
+    sampled: tuple[dict[int, list[dict[str, tuple]]], float],
+) -> None:
+    """Fill takes that are control-based instead of util-based.
+
+    Control = 2+ living Ts in the zone and no living CT in it, for
+    TAKE_HOLD_SECONDS+ in a row, the run starting within TAKE_WINDOW, and a
+    CT stood in the zone earlier that round (so it was taken from the CTs,
+    not just walked into). No extra tick queries: reuses the frames from
+    _sample_frames. Also fills `entered` on util takes.
+    """
+    by_round, dt = sampled
+    if not by_round or not dt:
+        return
+    zones = MAP_TAKES.get(map_name or "", {})
+    for r in rounds:
+        fr = by_round.get(id(r), [])
+        if not fr:
+            continue
+        for zone in zones:
+            frames_ts: list[list[str]] = []
+            frames_cts: list[list[str]] = []
+            for fr_ in fr:
+                ts, cts = [], []
+                for sid, (name, side, x, y, z, place) in fr_.items():
+                    if take_zone_of(map_name, x, y, z) != zone:
+                        continue
+                    if side == "T":
+                        ts.append(name)
+                    elif side == "CT":
+                        cts.append(sid)
+                frames_ts.append(ts)
+                frames_cts.append(cts)
+            ct_seen = next((i for i, c in enumerate(frames_cts) if c), None)
+            ct_deaths = [
+                i for i in range(1, len(fr))
+                for sid, (name, side, x, y, z, place) in fr[i - 1].items()
+                if side == "CT"
+                and take_zone_of(map_name, x, y, z) == zone
+                and sid not in fr[i]
+            ]
+            runs: list[tuple[int, int]] = []
+            i = 0
+            while i < len(frames_ts):
+                if len(frames_ts[i]) >= TAKE_HOLD_TS and not frames_cts[i]:
+                    j = i
+                    while (j + 1 < len(frames_ts)
+                           and len(frames_ts[j + 1]) >= TAKE_HOLD_TS
+                           and not frames_cts[j + 1]):
+                        j += 1
+                    runs.append((i, j))
+                    i = j + 1
+                else:
+                    i += 1
+            for i0, i1 in runs:
+                if (i1 - i0) * dt < TAKE_HOLD_SECONDS:
+                    continue
+                if i0 * dt > TAKE_WINDOW:
+                    continue
+                if ct_seen is None or ct_seen >= i0:
+                    continue
+                hold_start = i0 * dt
+                hold_time = (i1 - i0) * dt
+                holders = sorted({n for i in range(i0, i1 + 1) for n in frames_ts[i]})
+                ct_kills = sum(1 for d in ct_deaths if d <= i1)
+                existing = next((t for t in r.takes if t.area == zone), None)
+                if existing is not None:
+                    existing.held = True
+                    existing.entered = True
+                    existing.hold_start = hold_start
+                    existing.hold_time = hold_time
+                    existing.holders = holders
+                    existing.ct_kills = ct_kills
+                else:
+                    r.takes.append(TakeEvent(
+                        area=zone,
+                        time=hold_start,
+                        util=0,
+                        types=[],
+                        throwers=[],
+                        entered=True,
+                        held=True,
+                        hold_start=hold_start,
+                        hold_time=hold_time,
+                        holders=holders,
+                        ct_kills=ct_kills,
+                    ))
+                break  # first kept run only
+        # util takes without control: a living T in the zone within 10s of the take time
+        for t in r.takes:
+            if t.held or t.util <= 0:
+                continue
+            for i, fr_ in enumerate(fr):
+                if t.time <= i * dt <= t.time + 10.0:
+                    if any(side == "T" and take_zone_of(map_name, x, y, z) == t.area
+                           for sid, (name, side, x, y, z, place) in fr_.items()):
+                        t.entered = True
+                        break
+        r.takes.sort(key=lambda t: t.time)
+
+
 def _exec_moments(
     parser: DemoParser, rounds: list["RoundInfo"], tickrate: float, map_name: Optional[str] = None
 ) -> None:
@@ -1015,6 +1253,7 @@ def _exec_moments(
             if u.tick is not None and u.thrower_steamid
             and side_of.get((r.freeze_end_tick, str(u.thrower_steamid))) == 2
         ]
+        _find_takes([r], map_name, tickrate, side_of)
         ticks = sorted(u.tick for u in t_util)
         chosen: Optional[list[int]] = None
         chains: list[list[int]] = []
@@ -1040,19 +1279,24 @@ def _exec_moments(
                 r.exec_kind = "utility"
         if r.exec_tick is not None:
             r.exec_time = _time_in_round(r.exec_tick, r.freeze_end_tick, tickrate)
-        # Which site the exec hit: where the bomb went, else the site nearest
-        # the median landing of the exec's utility (if it is near either site).
+        # Which site the exec hit: where the bomb went, else the take zone the
+        # exec utility landed in, else the site nearest the median landing of
+        # the exec's utility (if it is near either site).
         if r.exec_tick is not None:
             if r.bomb is not None and r.bomb.site in ("A", "B"):
                 r.exec_site = r.bomb.site
-            elif sites and chosen:
+            elif chosen:
                 lands = [(u.x, u.y, u.z) for u in t_util
                          if u.tick in set(chosen) and None not in (u.x, u.y, u.z)]
                 if lands:
                     c = tuple(statistics.median(p[i] for p in lands) for i in range(3))
-                    site = min(sites, key=lambda k: math.dist(c, sites[k]))
-                    if math.dist(c, sites[site]) <= EXEC_SITE_RANGE:
-                        r.exec_site = site
+                    zone = take_zone_of(map_name, c[0], c[1], c[2])
+                    if zone is not None:
+                        r.exec_site = zone
+                    elif sites:
+                        site = min(sites, key=lambda k: math.dist(c, sites[k]))
+                        if math.dist(c, sites[site]) <= EXEC_SITE_RANGE:
+                            r.exec_site = site
 
     exec_ticks = sorted({r.exec_tick for r in rounds if r.exec_tick is not None})
     if not exec_ticks:
@@ -1263,12 +1507,16 @@ def _team_economy(parser: DemoParser, rounds: list["RoundInfo"], tickrate: float
 # (MAP_AREAS: A, B, Outside, ...) for at least STACK_MIN_SECONDS. Positions are
 # sampled STACK_HZ times a second; a dip below the minimum shorter than
 # STACK_GAP seconds (someone stepping over a callout line) doesn't break it.
-# Spawn areas are ignored: everyone starts there.
+# Spawn areas are ignored: everyone starts there. A stack is voided by T contact
+# inside STACK_CONTACT_WINDOW (see _stack_contacted). A stack must form before
+# the T exec; groups that form after it are defenses (rotations) and are dropped.
 STACK_HZ = 2
 STACK_MIN_PLAYERS = 4
 STACK_MIN_SECONDS = 10.0
 STACK_GAP = 2.0
 STACK_IGNORE_AREAS = {"CT spawn", "T spawn"}
+STACK_CONTACT_WINDOW = 45.0  # seconds into the round; T contact before this voids a stack
+STACK_CONTACT_UTIL_RANGE = 500.0  # units: T flash/he/molotov landing this close to a stacker is contact
 
 
 def _sample_frames(
@@ -1314,6 +1562,32 @@ def _sample_frames(
     return out, dt
 
 
+def _stack_contacted(r: "RoundInfo", t_names: set[str], t_sids: set[str],
+                     start: float, end: float, players: list[dict]) -> bool:
+    """True when Ts shot or threw utility at the stackers inside the first
+    STACK_CONTACT_WINDOW seconds, during [start, end] of the stack."""
+    hi = min(end, STACK_CONTACT_WINDOW)
+    if start >= STACK_CONTACT_WINDOW or hi < start:
+        return False
+    names = {p["name"] for p in players}
+    for d in r.damage:  # any T damage to a stacker (guns, HE, fire)
+        if (d.time_in_round is not None and start <= d.time_in_round <= hi
+                and d.victim in names and d.attacker in t_names):
+            return True
+    for k in r.kills:  # a stacker killed by a T
+        if (k.time_in_round is not None and start <= k.time_in_round <= hi
+                and k.victim in names and k.attacker in t_names):
+            return True
+    for u in r.util:  # T flash / HE / molotov landing near a stacker
+        if (u.type in ("flash", "he", "molotov") and u.thrower_steamid in t_sids
+                and u.time_in_round is not None and start <= u.time_in_round <= hi
+                and None not in (u.x, u.y, u.z)
+                and any(math.dist((u.x, u.y, u.z), (p["x"], p["y"], p["z"])) <= STACK_CONTACT_UTIL_RANGE
+                        for p in players)):
+            return True
+    return False
+
+
 def _find_stacks(
     parser: DemoParser, rounds: list["RoundInfo"], tickrate: float, map_name: Optional[str],
     sampled: tuple[dict[int, list[dict[str, tuple]]], float],
@@ -1344,6 +1618,9 @@ def _find_stacks(
         fr = frames.get(id(r))
         if not fr:
             continue
+        t_frames = by_round.get(id(r), [])
+        t_names = {v[0] for f in t_frames for v in f.values() if v[1] == "T"}
+        t_sids = {s for f in t_frames for s, v in f.items() if v[1] == "T"}
         stacked: dict[str, list[int]] = {}
         for i, areas in fr.items():
             for area, ps in areas.items():
@@ -1378,6 +1655,9 @@ def _find_stacks(
                 start_tick = r.freeze_end_tick + run[0] * step
                 end_tick = r.freeze_end_tick + run[-1] * step
                 st = _time_in_round(start_tick, r.freeze_end_tick, tickrate) or 0.0
+                et = _time_in_round(end_tick, r.freeze_end_tick, tickrate) or st
+                if _stack_contacted(r, t_names, t_sids, st, et, players):
+                    continue
                 plant = r.bomb.time_in_round if r.bomb is not None else None
                 if plant is not None and st >= plant:
                     phase = "after plant"
@@ -1385,10 +1665,14 @@ def _find_stacks(
                     phase = "after exec"
                 else:
                     phase = "before exec"
+                if phase == "after exec":
+                    continue  # formed after the T exec: a rotation/defense, not a stack
+                if r.exec_time is None and _stack_contacted(r, t_names, t_sids, 0.0, st, players):
+                    continue  # no exec found, but Ts were already on them before it formed
                 ev = StackEvent(
                     side="CT", area=area, start_tick=start_tick, end_tick=end_tick,
                     start_time=st,
-                    end_time=_time_in_round(end_tick, r.freeze_end_tick, tickrate) or st,
+                    end_time=et,
                     duration=round((run[-1] - run[0]) * dt, 1),
                     size=max(len(fr[i][area]) for i in run),
                     phase=phase,
@@ -1645,7 +1929,7 @@ def _replay_frames(parser: DemoParser, rounds: list["RoundInfo"], tickrate: floa
         return
     try:
         df = parser.parse_ticks(
-            ["X", "Y", "Z", "yaw", "health", "team_num", "active_weapon_name"], ticks=sorted(tick_round)
+            ["X", "Y", "Z", "yaw", "health", "team_num", "active_weapon_name", "inventory"], ticks=sorted(tick_round)
         )
     except Exception:  # noqa: BLE001
         return
@@ -1667,12 +1951,19 @@ def _replay_frames(parser: DemoParser, rounds: list["RoundInfo"], tickrate: floa
         p = players.get(sid)
         if p is None:
             p = players[sid] = {"name": row.name, "steamid": sid, "side": side,
-                                "pos": [None] * n, "hp": [0] * n, "wpn": [None] * n}
+                                "pos": [None] * n, "hp": [0] * n, "wpn": [None] * n, "inv": [None] * n}
         yaw = _as_float(row.yaw) or 0.0
         p["pos"][i] = [round(x), round(y), round(z), round(yaw)]
         p["hp"][i] = int(row.health) if pd.notna(row.health) else 0
         w = row.active_weapon_name
         p["wpn"][i] = str(w) if w is not None and not (isinstance(w, float) and pd.isna(w)) else None
+        inv = row.inventory
+        if isinstance(inv, (list, tuple)):
+            p["inv"][i] = [str(x) for x in inv]
+        elif inv is not None and not (isinstance(inv, float) and pd.isna(inv)):
+            p["inv"][i] = [str(inv)]
+        else:
+            p["inv"][i] = []
     for r in rounds:
         players = per_round.get(id(r))
         if not players:

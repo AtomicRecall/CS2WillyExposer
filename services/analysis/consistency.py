@@ -23,7 +23,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Optional
 
-from services.parser.parse_demo import DemoResult, area_of_place, parse_demos
+from services.parser.parse_demo import (
+    MAP_TAKES,
+    DemoResult,
+    area_of_place,
+    parse_demos,
+)
 
 DEFAULT_CELL = 200.0
 DEFAULT_ZCELL = 128.0
@@ -71,6 +76,7 @@ class RoundMeta:
     # round's CT stacks (parser StackEvents).
     economy: dict = field(default_factory=dict)
     ct_stacks: list = field(default_factory=list, repr=False)
+    takes: list = field(default_factory=list, repr=False)  # parser TakeEvents
     retake: Optional[object] = field(default=None, repr=False)  # parser RetakeEvent
     # For the viewer's 2D round replay (filled when the demos were parsed with
     # replay=True): sampled player frames plus the round's raw events.
@@ -127,6 +133,7 @@ def build_records(
                 player_samples=r.player_samples,
                 economy=r.economy,
                 ct_stacks=r.ct_stacks,
+                takes=r.takes,
                 retake=r.retake,
                 replay=r.replay,
                 util=r.util,
@@ -401,7 +408,17 @@ DEFENSE_MIN_ON_SITE = 2
 
 
 def cts_on_site(m: "RoundMeta") -> int:
-    """Living CTs in the exec site's area at the exec (from ct_positions)."""
+    """Living CTs in the exec site's area at the exec (from ct_positions).
+
+    For a take zone (e.g. "Ramp") the callout is matched exactly; otherwise the
+    MAP_AREAS area of the callout is used.
+    """
+    if m.exec_site is not None and m.exec_site not in ("A", "B") \
+            and m.exec_site in MAP_TAKES.get(m.map_name, {}):
+        return sum(
+            1 for p in m.ct_positions or []
+            if not p.get("dead") and p.get("place") == m.exec_site
+        )
     return sum(
         1 for p in m.ct_positions or []
         if not p.get("dead") and area_of_place(m.map_name, p.get("place")) == m.exec_site
@@ -441,11 +458,14 @@ def find_defenses(
     """
     groups: dict[tuple, list[tuple[str, int]]] = defaultdict(list)
     for rk, m in round_meta.items():
-        if m.ct_team is None or m.exec_site not in ("A", "B") or m.exec_time is None:
+        if m.ct_team is None or m.exec_time is None:
+            continue
+        if m.exec_site not in ("A", "B") and m.exec_site not in MAP_TAKES.get(m.map_name, {}):
             continue
         if team is not None and m.ct_team != team:
             continue
-        if cts_on_site(m) < DEFENSE_MIN_ON_SITE:
+        need_on = 1 if m.exec_site in MAP_TAKES.get(m.map_name, {}) else DEFENSE_MIN_ON_SITE  # Ramp is held by 1-2 CTs
+        if cts_on_site(m) < need_on:
             continue  # the Ts didn't execute into CTs: nothing was defended
         groups[(m.map_name, m.ct_team, m.exec_site)].append(rk)
 
@@ -537,6 +557,53 @@ def find_stacks(
             buys=dict(Counter(round_meta[rk].economy.get("CT", {}).get("buy") or "unknown"
                               for rk, _ in inst)),
             phases=dict(Counter(ev.phase for _, ev in inst)),
+            instances=inst,
+        ))
+    out.sort(key=lambda p: (p.support, p.demos), reverse=True)
+    return out
+
+
+# T takes: a take is TAKE_MIN_UTIL+ T grenades in one take zone in the first
+# TAKE_WINDOW seconds of the round (see _find_takes), or the Ts control the zone
+# with no utility (see _find_hold_takes). Grouped per team and area,
+# no minimum support: every take is listed, like CT stacks.
+
+
+@dataclass
+class TakePattern:
+    """Every T take of one map area, across rounds."""
+
+    map_name: str
+    team: str
+    area: str  # the take zone name (e.g. "Ramp")
+    support: int  # distinct (demo, round) with a take here
+    demos: int
+    rounds: list[tuple[str, int]]
+    wins: int  # rounds won by `team`
+    pistol: int
+    # [((demo, round), TakeEvent)], in round order
+    instances: list[tuple[tuple[str, int], object]] = field(default_factory=list, repr=False)
+
+
+def find_takes(
+    round_meta: dict[tuple[str, int], RoundMeta], team: Optional[str] = None
+) -> list[TakePattern]:
+    """Group a team's T takes by (map, area). Every take is kept."""
+    groups: dict[tuple, list] = defaultdict(list)
+    for rk, m in sorted(round_meta.items()):
+        if m.t_team is None or (team is not None and m.t_team != team):
+            continue
+        for ev in m.takes:
+            groups[(m.map_name, m.t_team, ev.area)].append((rk, ev))
+    out: list[TakePattern] = []
+    for (map_name, tm, area), inst in groups.items():
+        rkeys = sorted({rk for rk, _ in inst})
+        metas = [round_meta[rk] for rk in rkeys]
+        out.append(TakePattern(
+            map_name=map_name, team=tm, area=area, support=len(rkeys),
+            demos=len({d for d, _ in rkeys}), rounds=rkeys,
+            wins=sum(1 for m in metas if m.winner_team == tm),
+            pistol=sum(1 for m in metas if m.is_pistol),
             instances=inst,
         ))
     out.sort(key=lambda p: (p.support, p.demos), reverse=True)
@@ -668,4 +735,5 @@ def analyze(
         ),
         "stacks": find_stacks(round_meta, team=team),
         "retakes": find_retakes(records, round_meta, team=team),
+        "takes": find_takes(round_meta, team=team),
     }

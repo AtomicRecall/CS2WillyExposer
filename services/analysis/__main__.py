@@ -96,6 +96,20 @@ def _print_report(data: dict[str, Any], team_filter: str | None) -> None:
             print(f"      {demo}#{rn}  {ev.start_time:.0f}-{ev.end_time:.0f}s ({ev.duration:.0f}s), "
                   f"{ev.size} CTs, {ev.phase}: {guns}")
 
+    # --- T takes (every one, no support threshold) ---
+    takes = data.get("takes", [])
+    print(f"\n### T takes  ({len(takes)} areas)")
+    if not takes:
+        print("  (no takes: no zone with 2+ T grenades or T control in the first 45s)")
+    for tp in takes:
+        print(f"\n  {tp.team}  [{tp.map_name}]  {tp.area} take  x{tp.support} rounds in {tp.demos} demo(s)"
+              f"  ·  won {tp.wins}/{tp.support}")
+        for (demo, rn), ev in tp.instances:
+            util_part = f"{ev.util} util ({', '.join(ev.types)})" if ev.util else "no util"
+            held_part = (f", held {ev.hold_time:.0f}s from {ev.hold_start:.0f}s by {len(ev.holders)} T, "
+                         f"{ev.ct_kills} CT killed in it") if ev.held else ""
+            print(f"      {demo}#{rn}  {ev.time:.0f}s, {util_part}{held_part}")
+
     # --- CT retakes (every one, no support threshold) ---
     retakes = data.get("retakes", [])
     print(f"\n### CT retakes  ({len(retakes)} sites)")
@@ -180,6 +194,7 @@ def main(argv: list[str] | None = None) -> int:
             "strats": data["strats"],
             "stacks": data["stacks"],
             "retakes": data["retakes"],
+            "takes": data["takes"],
         }
         text = json.dumps(payload, indent=2, default=_json_default)
         if args.json_out == "-":

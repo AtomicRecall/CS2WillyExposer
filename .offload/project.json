@@ -1,0 +1,45 @@
+{
+  "_readme": "Per-repo config for C:\\Users\\Poop God\\offload\\orchestrate.py. Hard rules and acceptance commands come from CLAUDE.md. All patterns are Python regexes (case-insensitive) and run over the plan's goal, files and steps; prohibitions belong in Constraints, which are not scanned.",
+  "notes": ["Brain.md", "STATE.md"],
+  "rules_from": [{"file": "CLAUDE.md", "heading": "Hard rules"}],
+  "outline_files": ["AGENTS.md"],
+  "docs": ["AGENTS.md", "README.md", "CLAUDE.md"],
+  "docs_budget_tokens": 30000,
+  "guidance": [
+    "AGENTS.md is about 53 KB: steps cite its section (4 module reference, 5 DATA contract, 6 front end, 7 rules and gotchas, 8 adding a map), never the whole file.",
+    "services/viewer/build.py is very large: give line ranges or function names to read.",
+    "A new viewer data field goes parser dataclass -> build_records -> build.py helper -> JS -> AGENTS.md section 5 and README.",
+    "No tests exist; do not add tests or dependencies. Only de_nuke is calibrated.",
+    "Last step: one line each in Brain.md 'Recent changes' and STATE.md 'Done log'."
+  ],
+  "never_read": ["^viewer\\.html$", "^calib\\.html$", "(^|/)\\.venv/"],
+  "collapse_dirs_over": 30,
+  "rule_scope": ["goal", "files", "steps"],
+  "hard_rules": [
+    {"id": "html-fstring", "pattern": "(turn|convert|make|change|rewrite)\\w*\\s+[^.\\n]{0,30}_HTML[^.\\n]{0,30}\\b(f-?string|\\.format)|_HTML\\s*=\\s*[rR]?[fF][rR]?\"\"\"", "why": "Never turn _HTML in build.py into an f-string or use .format on it."},
+    {"id": "placeholder-dup", "pattern": "(add|insert|duplicate|another|second|extra)\\w*\\s+[^.\\n]{0,40}(__IMG_SRC__|__REPLAYS__|__DATA__)", "why": "__IMG_SRC__, __REPLAYS__ and __DATA__ appear exactly once each."},
+    {"id": "side-attribution", "pattern": "(attribut|group|count|split|aggregat)\\w*\\s+[^.\\n]{0,40}\\bby\\s+(side|t_side|ct_side)\\b", "why": "Attribute by clan via per-round t_team/ct_team, never by side."},
+    {"id": "raw-throw-support", "pattern": "support[^.\\n]{0,40}\\b(raw\\s+throw|throw\\s+count|number\\s+of\\s+throws)", "why": "support counts distinct (demo, round) pairs."},
+    {"id": "lower-threshold", "pattern": "(lower|reduce|decrease|relax|loosen)\\w*\\s+[^.\\n]{0,40}(threshold|min[_ -]?support|REACT_MIN_SHARE|minimum)", "why": "Don't lower thresholds to invent patterns with small samples."},
+    {"id": "per-round-parse-ticks", "pattern": "parse_ticks[^.\\n]{0,40}(per|each|every)\\s+round", "why": "Batch parse_ticks calls."},
+    {"id": "settings-local", "pattern": "\\.claude[/\\\\]settings\\.local\\.json", "why": "Don't edit .claude/settings.local.json."},
+    {"id": "commit", "pattern": "\\bgit\\s+(add|commit|push)\\b", "why": "The coder must not commit (and never *.dem, data/, viewer.html or .env)."},
+    {"id": "new-deps", "pattern": "\\b(pip|uv|npm|pnpm|yarn)\\s+(install|add)\\b", "why": "No new dependencies."}
+  ],
+  "acceptance": [
+    {"id": "viewer", "command": ".venv\\Scripts\\python scripts\\check_viewer.py",
+     "args_pattern": "( --expect \"[^\"\\r\\n&|;<>]+\")*",
+     "when_paths": ["^services/viewer/", "^assets/", "^scripts/check_viewer\\.py$"],
+     "describe": "JS syntax check of the _HTML template plus a real viewer build to a temp folder; add --expect \"text\" ONLY for literal text your change adds to the built page (a CSS/JS identifier or label); for CLI-only or Python-only changes give no args"},
+    {"id": "analysis", "command": ".venv\\Scripts\\python -m services.analysis demos",
+     "args_pattern": "( --team \"[^\"\\r\\n&|;<>]+\")?",
+     "when_paths": ["^services/analysis/", "^services/parser/"],
+     "describe": "run the analysis on demos (also exercises the parser); must exit 0"},
+    {"id": "default", "command": ".venv\\Scripts\\python -m services.analysis demos", "default": true,
+     "describe": "fallback for docs-only or other changes"}
+  ],
+  "escalate_keywords": ["\\battribut", "\\bthreshold", "\\bsupport\\b[^.\\n]{0,20}\\b(count|counting|pairs)", "\\bparse_ticks\\b", "\\bnew map\\b", "calibrat"],
+  "escalate_paths": ["^services/analysis/consistency\\.py$", "^services/parser/parse_demo\\.py$"],
+  "escalate_if_spans": ["^services/parser/", "^services/analysis/", "^services/viewer/"],
+  "limits": {"max_steps": 12, "max_step_chars": 1500, "max_pack_tokens": 25000}
+}

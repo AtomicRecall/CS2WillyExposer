@@ -24,7 +24,7 @@ finds what that team does **again and again**:
   when the T side executed. Who held which spot doesn't matter.
 - **CT defenses:** for each bomb site, how the CTs react when the Ts execute
   onto it: where they stand and what utility they throw back.
-- **CT stacks:** every time 4+ CTs held one area for 10s+, with the CT buy
+- **CT stacks:** every time 4+ CTs held one area for 10s+ (and the Ts were not on them in the first 45 s), with the CT buy
   (pistol / eco / half / force / full). Shown even when seen only once.
 - **CT retakes:** for each bomb site, what the CTs do after the plant: who
   goes for the bomb, from where, with what odds, how it ends (defused,
@@ -187,11 +187,19 @@ real columns of a demo before relying on a new field.
   `area_of_place(map, raw_place)` reads it (A/B sites always map to A/B, an
   unlisted callout is its own area). It lives here because stack detection
   needs it; `places.py` imports it for setup names.
+- `MAP_TAKES`: per-map take zones (`{zone: (x, y, radius_xy, z_min, z_max)}`).
+  `take_zone_of(map, x, y, z)` returns the zone whose circle holds the point,
+  else None. `TAKE_MIN_UTIL = 2` and `TAKE_WINDOW = 45.0`s.
+  `TAKE_HOLD_TS = 2` (living Ts in the zone with no CT in it) and
+  `TAKE_HOLD_SECONDS = 5.0` (that long in a row = control, see `_find_hold_takes`).
 - Team buy, see `_team_economy`: `BUY_SAMPLE_AT = (0.05, 10, 20)`s,
   `PISTOL_MONEY = 1000`, `FULL_BUY_EQUIP = 3800`, `ECO_EQUIP = 2000`,
   `ECO_MAX_PRIMARIES = 1`, `ECO_MAX_SHARE = 0.25`, `FORCE_SPEND_SHARE = 0.6`.
 - CT stacks, see `_find_stacks`: `STACK_HZ = 2`, `STACK_MIN_PLAYERS = 4`,
-  `STACK_MIN_SECONDS = 10`, `STACK_GAP = 2`s, `STACK_IGNORE_AREAS` (spawns).
+  `STACK_MIN_SECONDS = 10`, `STACK_GAP = 2`s, `STACK_IGNORE_AREAS` (spawns),
+  `STACK_CONTACT_WINDOW = 45.0`s (T contact in the first 45 s of the round
+  voids the stack), `STACK_CONTACT_UTIL_RANGE = 500.0` units (a T flash/HE/
+  molotov landing this close to a stacker counts as contact).
 - CT retakes, see `_find_retakes`: `RETAKE_CLOSE_IN = 250` units (closer to
   the bomb than at the plant = going for it), `RETAKE_SITE_RANGE = 350` (3D,
   "on site", besides the `BombsiteA/B` callout), `RETAKE_FIGHT_RANGE = 1000`
@@ -228,7 +236,19 @@ real columns of a demo before relying on a new field.
     longest first.
   - `end_tick, end_time`: smokes and fires only, when it faded or went out
     (early if an HE cleared it or a smoke put it out). None if unknown.
+  - `owner_side`: smokes only, `"T"`/`"CT"` of the player who bought it
+    (original owner) at release, or None. Sampled from the thrower just before
+    release via `active_weapon_original_owner`.
+  - `fire_kind`: fires only, `"incendiary"`/`"molotov"` (the grenade in the
+    thrower's hand at release), or None. Same batched query as `owner_side`.
 - `KillEvent`, `BombEvent`.
+- `TakeEvent`: one T-side take of a zone. `area` (zone name), `time` (first
+  qualifying grenade, or the control-run start for a control take, seconds into
+  the round), `util` (count; 0 for a control take), `types`, `throwers`,
+  `entered` (a living T in the zone within 10s of the take time) and `held`
+  (the control rule passed), `hold_start`/`hold_time` (control-run start and
+  length, s), `holders` (T names in the zone during the run), `ct_kills`
+  (CTs who died in the zone from freeze end to run end).
 - `StackEvent`: one CT stack. `side` ("CT"), `area`, `start_tick, end_tick,
   start_time, end_time, duration`, `size` (most CTs in the area at once),
   `phase` (`"before exec"` / `"after exec"` / `"after plant"`, by when it
@@ -265,7 +285,7 @@ real columns of a demo before relying on a new field.
   - `winner_team, t_team, ct_team`: clan names, resolved per round so the
     half-time side swap is handled.
   - `exec_tick, exec_time, exec_kind` (`"utility"` or `"plant"`) and
-    `exec_site` (`"A"`/`"B"`/None).
+    `exec_site` (`"A"`/`"B"`/a take zone name/None).
   - `ct_positions`: every CT at the exec. A living CT is
     `{name, steamid, x,y,z, place}`; a CT already dead has `dead: True`,
     x/y/z/place **where they died**, and `died, killer, weapon`.
@@ -279,6 +299,7 @@ real columns of a demo before relying on a new field.
     average best equipment value per player, `spent`/`money` are team
     totals, `share = spent / money`.
   - `ct_stacks`: `[StackEvent]` in time order.
+  - `takes`: `[TakeEvent]` in time order (see `_find_takes` and `_find_hold_takes`).
   - `retake`: `RetakeEvent` for a planted round with a CT alive at the
     plant, else None.
   - `replay`: only with `replay=True`, see `_replay_frames`. `None` otherwise.
@@ -333,11 +354,24 @@ real columns of a demo before relying on a new field.
   3. Unplanted round: the largest chain (3 or more pops) starting at least 15s
      into the round.
   4. `exec_tick` is the chain's **first** pop.
-  5. `exec_site` is the bomb site, or for an unplanted round the site nearest
-     the median landing of the chain's utility.
+  5. `exec_site` is the bomb site, or for an unplanted round the take zone the
+     exec utility landed in, else the site nearest the median landing of the
+     chain's utility.
   6. Then one batched tick query gets every CT's position at every exec tick.
-     Dead CTs are resolved to their death position from `player_death`, using
-     its `user_X/Y/Z` and `user_last_place_name` columns.
+      Dead CTs are resolved to their death position from `player_death`, using
+      its `user_X/Y/Z` and `user_last_place_name` columns.
+- `_find_takes(rounds, map_name, tickrate, side_of)`: per round, groups T util
+  (same filter as `_exec_moments`) in take zones with `time_in_round <=
+  TAKE_WINDOW`; a zone with ≥ `TAKE_MIN_UTIL` grenades becomes a `TakeEvent`
+  appended to the round. Called from `_exec_moments` after `t_util` is built
+  per round. No extra tick queries.
+- `_find_hold_takes(rounds, map_name, sampled)`: per round, per zone, finds the
+  first run of ≥ `TAKE_HOLD_SECONDS` of 2+ living Ts in the zone with no living
+  CT in it (run start within `TAKE_WINDOW`, and a CT in the zone earlier in the
+  round). Sets `held=True`/`entered=True` and `hold_start`/`hold_time`/`holders`/
+  `ct_kills` on the zone's existing util take, or appends a control-only take
+  (`util=0`). Also fills `entered` on util takes. Called after
+  `_sample_frames`, reusing its frames; no extra tick queries.
 - `_main_weapon(inventory)`: the first primary weapon, else the pistol.
 - `_sample_players`: one batched `parse_ticks` call at freeze end + 20s.
 - `_team_economy`: one batched `parse_ticks` of `team_num balance
@@ -359,13 +393,20 @@ real columns of a demo before relying on a new field.
 - `_find_stacks`: uses `_sample_frames`, living CTs grouped per frame by
   `area_of_place`. Frames with ≥ `STACK_MIN_PLAYERS` in one area form runs
   (gaps ≤ `STACK_GAP` merged); a run ≥ `STACK_MIN_SECONDS` is a stack. A
-  stacker is in the area for ≥ half the run. A second batched query
-  (`inventory current_equip_value`) at each stack's start fills guns.
+  stacker is in the area for ≥ half the run. A stack is dropped when T
+  contact (damage, a stacker killed by a T, or a T flash/HE/molotov within
+  `STACK_CONTACT_UTIL_RANGE` of a stacker) happened during the part of the
+  stack inside `STACK_CONTACT_WINDOW` (see `_stack_contacted`). A stack that
+  formed after the T exec (phase "after exec") is a rotation/defense and is
+  dropped, on every area; with no exec found, prior T contact drops it. Only
+  "before exec" and "after plant" stacks remain. A second
+  batched query (`inventory current_equip_value`) at each stack's start fills
+  guns.
 - `_load_expires`: expiry ticks per util type and `entityid`.
 - `_replay_frames`: one batched `parse_ticks` over every round, every
   `tickrate / REPLAY_HZ` ticks, with `X Y Z yaw health team_num
-  active_weapon_name`. Fills `RoundInfo.replay = {dt, n, end, players:[{name,
-  steamid, side, pos:[[x,y,z,yaw]|None per frame], hp:[...], wpn:[...]}]}`.
+  active_weapon_name inventory`. Fills `RoundInfo.replay = {dt, n, end, players:[{name,
+  steamid, side, pos:[[x,y,z,yaw]|None per frame], hp:[...], wpn:[...], inv:[list of item names per frame]}]}`.
   Once a player dies their position is frozen where they died and hp stays 0.
 - `_plant_positions` and `_label_sites`: A/B classification of plants.
 
@@ -404,7 +445,7 @@ real columns of a demo before relying on a new field.
 - `RoundMeta`: one per `(demo, round_no)`.
   - `map_name, demo, round_no, is_pistol, t_team, ct_team, winner_team, site`.
   - `exec_time, exec_kind, exec_site, ct_positions, player_samples`.
-  - `economy`, `ct_stacks`, `retake`: copied from the parser as is.
+  - `economy`, `ct_stacks`, `takes`, `retake`: copied from the parser as is.
   - For the replay: `replay` (the parser's frames), `util` and `kills` (the
     parser's raw `UtilEvent`/`KillEvent` lists, both teams), `damage` and
     `shots` (`HurtEvent`/`ShotEvent`), `bomb`,
@@ -416,6 +457,8 @@ real columns of a demo before relying on a new field.
   wins, signature_cells`.
 - `Defense`: `map_name, team, side="CT", site, support, demos, rounds, wins,
   sites, pistol, reactions=[((type, cell), [UtilRecord])]`.
+- `TakePattern`: `map_name, team, area, support` (distinct (demo, round)),
+  `demos, rounds, wins, pistol`, `instances=[((demo, round), TakeEvent)]`.
 - `StackPattern`: `map_name, team, area, support, demos, rounds, wins, sites,
   pistol, buys` (CT buy → stacks), `phases` (phase → stacks),
   `instances=[((demo, round), StackEvent)]`.
@@ -446,23 +489,28 @@ real columns of a demo before relying on a new field.
   - The signature is the cells present in at least half the cluster's rounds.
   - `wins` counts the rounds won by the team.
 - `cts_on_site(meta)`: living CTs in `ct_positions` whose callout's area is
-  the round's `exec_site`.
+  the round's `exec_site`. For a take zone (e.g. `"Ramp"`) the raw callout is
+  matched exactly instead.
 - `find_defenses(records, round_meta, min_support, team)`: groups a team's CT
-  rounds by `exec_site`, keeping only rounds where the Ts executed into CTs
+  rounds by `exec_site` (A/B or a take zone name), keeping only rounds where
+  the Ts executed into CTs
   (`cts_on_site ≥ DEFENSE_MIN_ON_SITE`). Reactions are CT throws in the window, keyed by
   `(type, cell)`, kept when they appear in at least `REACT_MIN_SHARE` of the
   rounds (and at least 2).
+- `find_takes(round_meta, team)`: groups a team's T takes by
+  `(map, team, area)`. **No minimum support**: every take is kept, by design.
+  Takes are attributed by `t_team`, never by side.
 - `find_stacks(round_meta, team)`: groups a team's CT stacks by
   `(map, team, area)`. **No minimum support**: every stack is kept, by design.
 - `find_retakes(records, round_meta, team)`: groups a team's post-plant CT
   rounds by `(map, team, site)`, retakes and saves. **No minimum support.**
 - `analyze(...)`: used by the analysis CLI only. Returns results, team_demos,
-  utility, strats, stacks and retakes. The analysis CLI prints them; the
+  utility, strats, stacks, retakes and takes. The analysis CLI prints them; the
   parser `summary` prints each round's retake or save.
 - `_cell`, `_jaccard`: helpers.
 
 `services/analysis/__main__.py` prints the report or JSON, including CT
-stacks. It does not include defenses or player profiles. The parser's
+stacks and T takes. It does not include defenses or player profiles. The parser's
 `summary` prints each round's buys and stacks.
 
 ### 4.4 `services/viewer/geo.py`: world → radar pixels
@@ -518,13 +566,14 @@ one feeds.
 | `_setup_name(map, markers)` | `"CT A stack"` / `"CT A setup · 3A 2B · holds …"` / `"CT balanced setup …"` | CT setup names |
 | `_area_count` | `"3A"`, `"1 Outside"` | Text inside setup names |
 | `_defense_display(round_meta, defenses, …)` | Entries in `DATA.strats` with `kind: "defense"`, ids `"d0", "d1", …` | "CT defenses" group in the dropdown and its panel |
+| `_take_display(records, round_meta, takes, …)` | Entries in `DATA.strats` with `kind: "take"`, `side: "T"`, ids `"x0", "x1", …`: `area`, `plan` ("T take: Ramp"), `points` (T utility landing in the take zone within `TAKE_WINDOW`, no repeat filter), `rounds`, `wins`, `round_plan` (per round: util count or "taken by fights, no util", plus the control hold); `ct/players/spots/round_info` empty | "T takes" optgroup in the dropdown; rendered like a T strat (`stratRoundChips`). A Ramp CT defense is an ordinary `kind: "defense"` with `exec_site: "Ramp"` |
 | `_stack_display(records, round_meta, stacks, …)` | Entries in `DATA.strats` with `kind: "stack"`, ids `"k0", "k1", …` | "CT stacks" group in the dropdown and its panel (`renderStack`); the blue zones and rows on the overview (`currentStacks`, `drawStackZone`, `stackRow`); `round_plan` gives each round's "part of" text |
 | `_retake_display(records, round_meta, retakes, …)` | Entries in `DATA.strats` with `kind: "retake"`, ids `"t0", "t1", …` | "CT retakes" group in the dropdown and its panel (`renderRetake`); routes, bombs and start dots on the map (`drawRetake`, `drawPlayers` with `m.retake`); `round_plan` gives each retake / save round's "part of" text (`extra_rounds` adds the saves and stack rounds to `round_ctx`) |
 | `_area_label(map, area)` | `"A"` / `"Outside"` / a prettified raw callout | Stack names |
 | `_player_profiles(round_meta, map, team, …)` | `DATA.players` | Players panel: spot badges, AWP badge, off-meta guns, ecos, map markers |
 | `_weapon_class`, `_top_places` | Helpers | AWP / default / off-meta / pistol colours and spot percentages |
 | `_round_context(round_meta, strats, map)` | `DATA.round_ctx` | The "part of: …" and T-exec timing lines in the hover tooltip for a pinned throw |
-| `_replay_display(round_meta, map, img_w, img_h)` | The separate replays JSON, keyed `"<demo>#<round>"` | The 2D round replay. Drops players who are never alive (coaches); fills missing kill sides from the roster; projects shot tracers (`SHOT_RANGE`) and drops 0-damage hits |
+| `_replay_display(round_meta, map, img_w, img_h)` | The separate replays JSON, keyed `"<demo>#<round>"` | The 2D round replay. Drops players who are never alive (coaches); fills missing kill sides from the roster; projects shot tracers (`SHOT_RANGE`) and drops 0-damage hits; shortens weapon names (`_short_weapon`) and run-length encodes each player's remaining utility counts as icon stems + counts (`hold`, via `_pocket_items`) |
 | `_rle`, `_json_for_script` | Helpers | Run-length health/weapon lists; script-safe JSON |
 | `_round_outcomes`, `_team_side_round_counts`, `_mode`, `_mmss`, `_short_demo`, `_image_info` | Helpers | Win/plant counts, frequency denominators, `m:ss` times, demo labels, image size |
 
@@ -566,6 +615,12 @@ StratEntry = { id /*int*/, kind?: undefined, label, plan, side, support, demos,
 
 DefenseEntry = same shape + { id:"d<n>", kind:"defense", exec_site:"A"|"B" },
   points also carry count_txt and after ("~3s after the exec starts")
+
+TakeEntry = { id:"x<n>", kind:"take", area, plan /*"T take: Ramp"*/, label, side:"T",
+  support, demos, sites, rounds, wins, pistol,
+  points /*T utility in the take zone, no repeat filter*/,
+  ct/players/spots/round_info empty,
+  round_plan:{key: "T take: Ramp · 2 util · held 10s, 1 CT killed"} }
 
 Marker   = { x, y, name, place, key, round, vs, exec, exec_kind, won,
              dead, died, killer }
@@ -611,9 +666,10 @@ Replay = { round, demo /*short*/, t, ct, winner, winner_side, reason, pistol,
   dt /*s per frame*/, n /*frames*/, end, exec, exec_site,
   players:[{ name, side, team, f:[x,y,yaw, x,y,yaw, …] /*one triple per frame,
              world yaw in degrees*/, hp:[[frame,hp],…], w:[[frame,weaponIdx],…],
+             hold:[[frame, {items: [[iconStem, count], …]}],…] /*remaining utility as icon stems + counts, run-length; guns are not counted here*/,
              death /*frame*/ | null }],
   weapons:[name],                                   // indexed by w
-  util:[{ type, by, side, bl:[[name,dur,who]] | null /*flash; who: enemy|team|self*/, t0 /*thrown*/,
+  util:[{ type, by, side, own /*smoke buyer's side "T"|"CT"|null, smokes only*/, fk /*"inc"|"mol"|null, fires only: the grenade in the thrower's hand*/, bl:[[name,dur,who]] | null /*flash; who: enemy|team|self*/, t0 /*thrown*/,
           t1 /*popped*/, t2 /*faded*/, land:[x,y], r /*px*/, path:[[[x,y],…]] }],
   kills:[{ t, by, bys, who, whos, wpn, hs }],
   bomb: { t, site, by, at:[x,y]|null, defused, exploded } | null,
@@ -684,18 +740,30 @@ HTML, CSS and ES2020 JS, with no libraries.
 
 **Interaction functions**
 
-- `hoverUtil(p, on, from)`: the one hover effect, used by map circles and list
-  rows alike. Points remember their SVG group (`p._g`) and list row
-  (`p._li`), set in `attach` and `wireUtilItem`.
+- `hoverUtil(p, on, from, now)`: the one hover effect, used by map circles
+  and list rows alike. A pinned utility's throw paths only call
+  `keepHover(p)` on enter (cancel a pending un-hover if `p` is already lit)
+  and `hoverUtil(p, false)` on leave: they must never **start** the
+  spotlight, or crossing a thin path dims and undims the whole map. Points remember their
+  SVG group (`p._g`) and list row (`p._li`), set in `attach` and
+  `wireUtilItem`. It tracks the lit utility in `hovered`; `setHover(p, on,
+  from)` does the actual work.
   - Adds `.hot` to the group, `.isolating` to `#plot` (hides every other
     `.util`), `.spot` to `#mapbox` (dims the radar), `.hot` to the row and
     `.hovering` to `#list` (fades the other rows).
   - The hot group shows its `.pulse` ring and `.callout` name
-    (`hoverDecor`), and is moved to the front.
+    (`hoverDecor`). It is **not** moved to the front (the others are hidden
+    anyway, and moving it re-fires leave/enter: flicker).
   - Previews the hovered utility's throws; on leave the pinned one's throws
     come back. From the map it scrolls the row into view (wide layout only).
-- `attach(circle, point, tipFn, group)`: map circles → `hoverUtil`, tooltip,
-  click calls `pin(p)`.
+  - Leaving is deferred by `UNHOVER_MS` (80ms) and cancelled by the next
+    enter, so moving between a group's circles, onto the pinned throw paths
+    or straight to another utility never blinks the spotlight off. Pass
+    `now = true` to unlight at once (`openReplay`). `render`/`renderStrat`
+    reset `hovered` when they wipe `#plot`.
+- `attach(circle, point, tipFn, group)`: wires the utility's `<g>` once
+  (`grp._wired`), not each circle → `hoverUtil`, tooltip, click calls
+  `pin(p)`. A group has several circles; per-circle enter/leave flickered.
 - `wireUtilItem(row, p)`: list rows (`.item.u`) → `hoverUtil`, click pins,
   round chips. `markPinned()` marks the pinned row.
 - `roundChips(p)`, `stratRoundChips(s)`, `wireChips(el, p)`: the `▶ R#`
@@ -739,6 +807,27 @@ HTML, CSS and ES2020 JS, with no libraries.
     `spotsTxt`, `wl`, `execTxt`.
   - `playerColor(s, name)`: a stable colour from `s.players` order.
 
+**Smoke fill**: a smoke floods the open floor around where it popped and
+stops at walls (like the game), drawn as puffs inside a masked shape.
+`walkMask()` reads the radar image (`<img alt="map">`) into an `Uint8Array` of
+floor pixels (any pixel brighter than `WALK_MIN`). `smokeFill(cx, cy, r)`
+floods the floor with a Dijkstra (16-way, no cutting wall corners) up to
+`SMOKE_FILL` x the cloud's area and never past `SMOKE_REACH` radii of walk
+distance; it returns `{cells, dists, done, ww, ox, oy, D}` (cells in distance
+order). Distances are near-Euclidean, and the cloud's edge is lumpy: pixels
+are ranked by walk distance divided by a gentle bumpy factor around the pop
+(`SMOKE_LUMP`, fraction of radius), so on open floor the cloud is a lumpy
+circle. `SMOKE_FILL` (1.5) and `SMOKE_REACH` (3.0) are fixed. `smokeImages(F, col)` builds the mask image, the edge image and
+`SMOKE_STAGES` stage images (prefixes of `cells`, each a soft blurred white
+shape; the last stage is the full fill). The mask `<image>`'s href is swapped
+to the next stage over `SMOKE_BLOOM` seconds, so the bloom grows along the
+floor; the edge image shows only once the bloom is done. Filled smokes draw
+soft `rpSmkPuffCT`/`rpSmkPuffT`-gradient puffs (and a base rect), not the flat
+round-cloud circles. The colour follows the smoke's original owner (buyer),
+not the thrower: a CT smoke is cool blue-grey and a T smoke is warm dusty
+brown, and both fade to grey over the smoke's life (a `saturate` feColorMatrix
+filter on the cloud, driven from the frame update).
+
 **2D round replay** (the section after the tooltip helpers)
 
 - `replays()` parses the `#replays` JSON on first use. `REPLAY_KEYS` (from
@@ -762,10 +851,12 @@ HTML, CSS and ES2020 JS, with no libraries.
     victim (`posAt` at the shot) or `b`.
   - Smokes: puffs inside a `<g>` masked by `<mask id="rpSmk<i>">`. Every
     shot whose line crosses the cloud while it's up (`chord()`) gets a black
-    line in the mask, which thins out over `HOLE_LIFE`: the bullet hole. A
-    `poof` ring on pop; a `timer` ring and `ttxt` for the time left.
-  - Molotovs: seeded random flames (`seeded()`) that light up by distance
-    from the centre over `MOLLY_SPREAD`, on a growing `base` disk.
+    line in the mask, which thins out over `HOLE_LIFE`: the bullet hole.
+    Filled smokes draw no rings at all (no poof, no timer); only the `ttxt`
+    seconds-left text. The round fallback (when `smokeFill` returns null)
+    keeps the poof ring and the timer ring.
+  - Molotovs: same floor fill as smokes (`smokeFill` with a per-kind option,
+    `FIRE` table: incendiary = `{ fill: 0.67, reach: 1.6, lump: 0.03, low: 0, spread: 1.2 }`, molotov = `{ fill: 1.0, reach: 2.2, lump: 0.12, low: 1.0, spread: 1.8 }`), drawn as puffs inside the same `<mask>`, blooming over the fill's own spread time. The grenade in the thrower's hand decides the kind (`u.fk`, from the parser): a CT incendiary is smaller, round and even (blue rim at the base, `rpFireInc` flames, white-blue flash pop, 5.5 s fallback life), a T molotov is ~1.5x the area, irregular (`rpFireMol` flames, dark smoke haze, glass-shatter shard pop, 7 s fallback life). Filled fires draw no circles (no timer ring); only the `ttxt` seconds-left text. The round fallback (when `smokeFill` returns null) keeps the old spread-over-`MOLLY_SPREAD` flames.
   - Smokes also get `blasts`: every HE that pops in or near the cloud while
     it's up adds a circle filled with the `rpHeHole` gradient to the mask,
     centred on the end of the HE's flight path, `HE_CLEAR_UNITS` in radius.

@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import math
+import re
 import statistics
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -18,8 +19,11 @@ from services.analysis.consistency import (
     find_retakes,
     find_stacks,
     find_strats,
+    find_takes,
 )
-from services.parser.parse_demo import MAP_AREAS, PISTOLS, STACK_MIN_PLAYERS, STACK_MIN_SECONDS, parse_demos
+from services.parser.parse_demo import (
+    MAP_AREAS, PISTOLS, STACK_MIN_PLAYERS, STACK_MIN_SECONDS, TAKE_WINDOW, parse_demos, take_zone_of,
+)
 from services.viewer.geo import level_of, units_to_pixels, world_to_pixel
 from services.viewer.places import PlaceIndex, area_of, pretty_place
 
@@ -544,6 +548,65 @@ def _defense_display(round_meta, defenses, map_name, img_w, img_h, team, places)
     return out
 
 
+def _take_display(records, round_meta, takes, map_name, img_w, img_h, team, places):
+    """T takes (kind "take", ids "x0", "x1", ...): one entry per (team, area)
+    with the T utility that landed in the take zone, every attempt."""
+    idx: dict[tuple, list] = defaultdict(list)
+    for r in records:
+        if r.side == "T":
+            idx[(r.team, r.demo, r.round_no)].append(r)
+    out = []
+    for i, tp in enumerate(takes):
+        if tp.map_name != map_name or (team is not None and tp.team != team):
+            continue
+        cells: dict[tuple, list] = defaultdict(list)
+        for demo, rno in tp.rounds:
+            for rec in idx.get((tp.team, demo, rno), []):
+                t = rec.throw_time if rec.throw_time is not None else rec.time_in_round
+                if t is None or t > TAKE_WINDOW or None in (rec.x, rec.y, rec.z):
+                    continue
+                if take_zone_of(map_name, rec.x, rec.y, rec.z) == tp.area:
+                    cells[(rec.type, rec.cell)].append(rec)
+        points = []
+        for (typ, _cell), items in cells.items():
+            mx = statistics.median(it.x for it in items)
+            my = statistics.median(it.y for it in items)
+            mz = statistics.median(it.z for it in items)
+            px = world_to_pixel(map_name, mx, my, mz, img_w, img_h)
+            if px is None:
+                continue
+            times = [it.time_in_round for it in items if it.time_in_round is not None]
+            place = places.name(map_name, mx, my, mz) if places else None
+            points.append({
+                "x": px[0], "y": px[1], "type": typ, "place": place,
+                "title": f"{UTIL_NAME.get(typ, typ)} → {place or 'unknown spot'}",
+                "count": len({(it.demo, it.round_no) for it in items}),
+                "time": _mmss(statistics.median(times)) if times else None,
+                "throws": _throw_list(items, round_meta, map_name, img_w, img_h),
+            })
+        points.sort(key=lambda p: -p["count"])
+        plan = f"T take: {tp.area}"
+        winpct = round(100 * tp.wins / tp.support) if tp.support else 0
+        n_util = sum(1 for _, ev in tp.instances if ev.util > 0)
+        n_fight = sum(1 for _, ev in tp.instances if ev.util == 0)
+        round_plan = {}
+        for (demo, rno), ev in tp.instances:
+            key = f"{demo}#{rno}"
+            round_plan[key] = (f"T take: {tp.area} · "
+                               + ("taken by fights, no util" if not ev.util else f"{ev.util} util")
+                               + (f" · held {ev.hold_time:.0f}s, {ev.ct_kills} CT killed" if ev.held else ""))
+        out.append({
+            "id": f"x{i}", "kind": "take", "side": "T", "area": tp.area, "plan": plan,
+            "label": f"{plan} — {tp.support} round(s) ({n_util} with util, {n_fight} by fights only), "
+                     f"{tp.demos} demo(s), won {winpct}%",
+            "support": tp.support, "demos": tp.demos, "sites": {},
+            "rounds": [f"{d}#{r}" for d, r in tp.rounds], "wins": tp.wins, "pistol": tp.pistol,
+            "points": points, "ct": [], "players": [], "spots": [], "round_info": [],
+            "round_plan": round_plan,
+        })
+    return out
+
+
 BUY_NAME = {"pistol": "pistol round", "eco": "eco", "half": "half buy", "force": "force buy",
             "full": "full buy", "unknown": "buy unknown"}
 
@@ -873,6 +936,114 @@ UTIL_LINGER = {"smoke": 20.0, "molotov": 7.0}
 SHOT_RANGE = 1400.0
 
 
+# Short display names for the held item shown above a player in the replay.
+_SHORT_WPN = {
+    "knife": "Knife", "knife_t": "T Knife",
+    "High Explosive Grenade": "HE", "Incendiary Grenade": "Molotov",
+    "Smoke Grenade": "Smoke", "Flashbang": "Flash", "Decoy Grenade": "Decoy",
+    "C4 Explosive": "C4",
+}
+# Utility items -> the icon stem used for their pocket counts (canonical order).
+_POCKET_ITEMS = {
+    "Smoke Grenade": "smokegrenade", "Flashbang": "flashbang",
+    "High Explosive Grenade": "hegrenade", "Incendiary Grenade": "molotov",
+    "Molotov": "molotov", "Decoy Grenade": "decoy", "C4 Explosive": "c4",
+}
+_POCKET_ORDER = ["smokegrenade", "flashbang", "hegrenade", "molotov", "decoy", "c4"]
+# Display names (as shown in the replay) and engine kill-feed weapon strings -> icon stem.
+_ICON_ALIAS = {
+    # guns
+    "ak47": "ak47", "ak-47": "ak47",
+    "m4a1": "m4a1", "m4a1-s": "m4a1_silencer", "m4a1_silencer": "m4a1_silencer", "m4a4": "m4a1",
+    "awp": "awp", "aug": "aug", "famas": "famas", "galilar": "galilar", "galil ar": "galilar",
+    "mac10": "mac10", "mp9": "mp9", "p90": "p90", "ssg08": "ssg08", "ssg 08": "ssg08",
+    "ump45": "ump45", "ump-45": "ump45", "xm1014": "xm1014",
+    "deagle": "deagle", "desert eagle": "deagle", "elite": "elite", "dual berettas": "elite",
+    "fiveseven": "fiveseven", "five-seveN".lower(): "fiveseven", "glock": "glock", "glock-18": "glock",
+    "p250": "p250", "tec9": "tec9", "tec-9": "tec9", "usp_silencer": "usp_silencer", "usp-s": "usp_silencer",
+    "mac-10": "mac10", "zeus x27": "taser",
+    # utility / held items
+    "hegrenade": "hegrenade", "he": "hegrenade", "high explosive grenade": "hegrenade",
+    "inferno": "molotov", "incendiary grenade": "molotov", "molotov": "molotov",
+    "smokegrenade": "smokegrenade", "smoke": "smokegrenade",
+    "flashbang": "flashbang", "flash": "flashbang",
+    "decoy": "decoy", "c4 explosive": "c4", "c4": "c4", "planted_c4": "planted_c4",
+    # knives (display names and engine strings)
+    "knife": "knife", "t knife": "knife_t", "knife_t": "knife_t",
+    "karambit": "knife_karambit", "butterfly knife": "knife_butterfly",
+    "stiletto knife": "knife_stiletto", "m9 bayonet": "knife_m9_bayonet",
+    "skeleton knife": "knife_skeleton", "shadow daggers": "knife_push",
+}
+# Kill-feed engine strings with no icon (fall back to the plain word).
+_ICON_SKIP = {"world", ""}
+
+
+def _short_weapon(w) -> str:
+    if not w:
+        return ""
+    return _SHORT_WPN.get(w, w)
+
+
+def _icon_stem(name) -> Optional[str]:
+    """Icon stem for a display weapon name or engine kill-feed string (None if none/unknown)."""
+    if not name:
+        return None
+    key = str(name).strip().lower()
+    if key in _ICON_SKIP:
+        return None
+    return _ICON_ALIAS.get(key)
+
+
+_KILL_FLAG_ORDER = [
+    ("noscope", "noscope"), ("attacker_in_air", "inairkill"), ("thrusmoke", "smoke_kill"),
+    ("attacker_blind", "blind_kill"), ("penetrated", "penetrate"), ("headshot", "icon_headshot"),
+    ("dominated", "domination"), ("revenge", "revenge"),
+]
+
+
+def _kill_flags(k) -> list[str]:
+    """Icon stems for a kill's special types, in display order ([] for a plain kill)."""
+    if (k.weapon or "").lower() == "planted_c4":
+        return []
+    if not k.attacker or k.attacker == k.victim or (k.weapon or "").lower() == "world":
+        return ["icon_suicide"]
+    return [stem for attr, stem in _KILL_FLAG_ORDER if getattr(k, attr, None)]
+
+
+def _pocket_items(items) -> list[list]:
+    """Remaining utility held as [[iconStem, count], ...] in a fixed display order."""
+    counts: dict[str, int] = {}
+    for it in items or []:
+        stem = _POCKET_ITEMS.get(it)
+        if stem:
+            counts[stem] = counts.get(stem, 0) + 1
+    return [[s, counts[s]] for s in _POCKET_ORDER if counts.get(s)]
+
+
+def _load_icons(icon_dir: Path, stems: set[str]) -> dict:
+    """Embed the requested SVG icons as data URIs (with aspect ratio for layout)."""
+    out = {}
+    if not icon_dir.is_dir():
+        return out
+    for stem in sorted(stems):
+        f = icon_dir / f"{stem}.svg"
+        if not f.exists():
+            continue
+        raw = f.read_bytes()
+        text = raw.decode("utf-8", "replace")
+        m = re.search(r'viewBox="0 0 ([\d.]+) ([\d.]+)"', text) or re.search(r'width="([\d.]+)px?" height="([\d.]+)px?"', text)
+        aspect = 1.0
+        if m:
+            try:
+                w, h = float(m.group(1)), float(m.group(2))
+                if h > 0:
+                    aspect = round(w / h, 3)
+            except ValueError:
+                pass
+        out[stem] = {"uri": f"data:image/svg+xml;base64,{base64.b64encode(raw).decode('ascii')}", "a": aspect}
+    return out
+
+
 def _rle(values: list) -> list[list]:
     """[a, a, a, b, b] -> [[0, a], [3, b]]: run starts only, for values that rarely change."""
     out: list[list] = []
@@ -899,6 +1070,7 @@ def _replay_display(round_meta, map_name, img_w, img_h) -> dict[str, dict]:
         widx: dict[Optional[str], int] = {}
 
         def wi(w):
+            w = _short_weapon(w)
             if w not in widx:
                 widx[w] = len(weapons)
                 weapons.append(w or "")
@@ -920,8 +1092,10 @@ def _replay_display(round_meta, map_name, img_w, img_h) -> dict[str, dict]:
                 hp = p["hp"]
                 death = next((i for i in range(1, len(hp)) if hp[i] <= 0 < hp[i - 1]), None)
                 team = m.t_team if p["side"] == "T" else m.ct_team
+                hold = _rle([{"items": _pocket_items(inv)} for inv in (p.get("inv") or [None] * len(hp))])
                 players.append({"name": p["name"], "side": p["side"], "team": team, "f": flat,
-                                "hp": _rle(hp), "w": _rle([wi(w) for w in p["wpn"]]), "death": death})
+                                "hp": _rle(hp), "w": _rle([wi(w) for w in p["wpn"]]),
+                                "hold": hold, "death": death})
         if not players:
             continue
 
@@ -933,11 +1107,15 @@ def _replay_display(round_meta, map_name, img_w, img_h) -> dict[str, dict]:
             if land is None:
                 continue
             pop = u.time_in_round
+            linger = UTIL_LINGER.get(u.type)
+            if u.type == "molotov" and u.fire_kind == "incendiary":
+                linger = 5.5
             end = u.end_time if u.end_time is not None else (
-                pop + UTIL_LINGER[u.type] if pop is not None and u.type in UTIL_LINGER else pop)
+                pop + linger if pop is not None and linger is not None else pop)
             side = next((p["side"] for p in players if p["name"] == u.thrower), None)
             util.append({
-                "type": u.type, "by": u.thrower, "side": side,
+                "type": u.type, "by": u.thrower, "side": side, "own": u.owner_side,
+                "fk": "inc" if u.fire_kind == "incendiary" else "mol" if u.fire_kind == "molotov" else None,
                 "bl": [[b["name"], b["duration"], b.get("who")] for b in u.blinded] if u.type == "flash" else None,
                 "t0": u.throw_time if u.throw_time is not None else pop, "t1": pop, "t2": end,
                 "land": [round(land[0], 1), round(land[1], 1)],
@@ -952,7 +1130,7 @@ def _replay_display(round_meta, map_name, img_w, img_h) -> dict[str, dict]:
         kills = [
             {"t": k.time_in_round, "by": k.attacker, "bys": k.attacker_side or side_of.get(k.attacker),
              "who": k.victim, "whos": k.victim_side or side_of.get(k.victim), "wpn": k.weapon,
-             "hs": bool(k.headshot)}
+             "hs": bool(k.headshot), "fl": _kill_flags(k)}
             for k in m.kills if k.time_in_round is not None
         ]
         names = set(side_of)
@@ -1063,6 +1241,8 @@ def build_viewer(
     data["strats"] += _defense_display(round_meta, defenses, map_name, img_w, img_h, team, places)
     retakes = find_retakes(records, round_meta, team=team)
     data["strats"] += _retake_display(records, round_meta, retakes, map_name, img_w, img_h, team, places)
+    takes = find_takes(round_meta, team=team)
+    data["strats"] += _take_display(records, round_meta, takes, map_name, img_w, img_h, team, places)
     stacks = find_stacks(round_meta, team=team)
     data["strats"] += _stack_display(records, round_meta, stacks, map_name, img_w, img_h, team, places)
     data["stack_rule"] = {"players": STACK_MIN_PLAYERS, "seconds": STACK_MIN_SECONDS}
@@ -1078,6 +1258,27 @@ def build_viewer(
 
     replays = _replay_display(round_meta, map_name, img_w, img_h) if replay else {}
     data["replay_keys"] = sorted(replays)
+
+    # Embed the SVG icons actually used by the replay (held item + pocket counts + kill feed).
+    icon_stems: set[str] = set()
+    for r in replays.values():
+        for w in r["weapons"]:
+            stem = _icon_stem(w)
+            if stem:
+                icon_stems.add(stem)
+        for p in r["players"]:
+            for _, h in (p.get("hold") or []):
+                for stem, _count in (h.get("items") if isinstance(h, dict) else []):
+                    icon_stems.add(stem)
+        for k in r["kills"]:
+            stem = _icon_stem(k.get("wpn") or "")
+            if stem:
+                icon_stems.add(stem)
+            icon_stems.update(k.get("fl") or [])
+    icons_dir = Path(__file__).resolve().parents[2] / "assets" / "icons"
+    data["icons"] = _load_icons(icons_dir, icon_stems)
+    # name (display or engine string, lowercased) -> icon stem; JS resolves via this.
+    data["icon_names"] = {k: v for k, v in _ICON_ALIAS.items() if v in data["icons"]}
 
     # Split on the placeholders once, so JSON that happens to contain a
     # placeholder's text can never be substituted into.
@@ -1103,6 +1304,8 @@ _HTML = r"""<!DOCTYPE html>
            gap:16px; align-items:baseline; flex-wrap:wrap; }
   header h1 { font-size:16px; margin:0; font-weight:600; }
   header .sub { color:var(--muted); }
+  header .titlebox { display:flex; flex-direction:column; gap:2px; }
+  header .ver { color:var(--muted); font-size:11px; }
   .wrap { display:flex; gap:16px; padding:16px; align-items:flex-start; flex-wrap:wrap; }
   .mapbox { position:relative; width:min(760px, 92vw); aspect-ratio:1/1; flex:0 0 auto;
             border:1px solid var(--line); border-radius:8px; overflow:hidden; background:#000; }
@@ -1220,9 +1423,19 @@ _HTML = r"""<!DOCTYPE html>
   #rpClock.bomb { color:#f87171; }
   #rpResult { margin-top:4px; font-weight:600; }
   #rpFeed { top:10px; right:calc(24px + clamp(150px, 27%, 230px)); display:flex; flex-direction:column; gap:3px; align-items:flex-end; }
-  #rpFeed .kf { background:#000b; border:1px solid #333; border-radius:4px; padding:2px 7px; font-size:12px;
-                animation:slidein .25s ease-out; white-space:nowrap; }
-  #rpFeed .kf.mine { border-color:#b91c1c; }
+  #rpFeed .kf { background:#000d; border:1px solid #3a4150; border-radius:6px; padding:4px 10px; font-size:12px;
+                animation:slidein .25s ease-out; white-space:nowrap; display:grid; align-items:center; grid-template-columns:minmax(0,1fr) auto minmax(0,1fr); min-width:320px; }
+  #rpFeed .kf.mine { background:#000; border:2px solid #ef2b2b; padding:3px 9px; box-shadow:0 2px 10px #000a; }
+  /* Every part of the card is separated by a clear margin (and thin dividers). */
+  #rpFeed .kfa { font-weight:700; overflow:hidden; text-overflow:ellipsis; text-align:right; padding-right:12px; border-right:1px solid #3a4150; }
+  #rpFeed .kfw { font-weight:700; overflow:hidden; text-overflow:ellipsis; text-align:left; padding-left:12px; border-left:1px solid #3a4150; }
+  /* Middle group: weapon icon and kill type pill, spaced apart. */
+  #rpFeed .kmid { display:flex; align-items:center; justify-content:center; gap:9px; padding:0 12px; }
+  /* Icons must never be compressed by the layout — each card keeps its own fixed size. */
+  #rpFeed .kmid img { position:static; inset:auto; filter:none; transition:none; flex:0 0 auto; display:block; height:16px; width:auto; max-width:none; object-fit:contain; }
+  #rpFeed .kt { font-size:9.5px; letter-spacing:.7px; text-transform:uppercase; color:#cbd5e1; white-space:nowrap;
+                border:1px solid #3a4150; background:#141821; padding:2px 6px; border-radius:999px; }
+  #rpFeed .kt.headshot { color:#fde047; border-color:#7c5e10; background:#241f08; }
   @keyframes slidein { from { transform:translateX(20px); opacity:0; } to { transform:none; opacity:1; } }
   #rpBar { left:0; right:0; bottom:0; transform:translateY(24px); padding:18px 10px 8px;
            background:linear-gradient(transparent, #000d 35%); font-size:12px; }
@@ -1239,7 +1452,9 @@ _HTML = r"""<!DOCTYPE html>
   #rpRoster .pc span { position:relative; display:flex; justify-content:space-between; gap:6px; padding:1px 6px;
                        white-space:nowrap; line-height:17px; }
   #rpRoster .pc b { overflow:hidden; text-overflow:ellipsis; }
-  #rpRoster .pc em { font-style:normal; color:#c5cad3; font-size:11px; overflow:hidden; text-overflow:ellipsis; }
+  #rpRoster .pc em { font-style:normal; color:#c5cad3; font-size:11px; overflow:hidden; text-overflow:ellipsis; display:flex; align-items:center; gap:4px; white-space:nowrap; }
+  #rpRoster .pc em img { position:static; inset:auto; filter:none; transition:none; flex:0 0 auto !important; min-width:0; display:block; width:auto; height:12px; }
+  #rpRoster .pc em .hpnum { font-weight:700; color:#e5e7eb; margin-left:auto; }
   #rpRoster .pc.dead { opacity:.4; }
   #rpRoster .pc.dead b { text-decoration:line-through; }
   #rpRoster .pc.hl { box-shadow:inset 0 0 0 1px #fff; }
@@ -1279,7 +1494,10 @@ _HTML = r"""<!DOCTYPE html>
 </head>
 <body>
 <header>
-  <h1>CS2 Stratbook — <span id="teamName"></span></h1>
+  <div class="titlebox">
+    <h1>CS2 Stratbook — <span id="teamName"></span></h1>
+    <div class="ver">v0.1.0</div>
+  </div>
   <span class="sub" id="mapName"></span>
   <span class="sub" id="teamPick"></span>
 </header>
@@ -1388,6 +1606,8 @@ const defGroup = document.createElement("optgroup");
 defGroup.label = "CT defenses — how the CTs answer each site's execs";
 const retakeGroup = document.createElement("optgroup");
 retakeGroup.label = "CT retakes — what the CTs do after the plant (every one)";
+const takeGroup = document.createElement("optgroup");
+  takeGroup.label = "T takes — Ts take an area from the CTs, with utility or by fights (every one)";
 const stackGroup = document.createElement("optgroup");
 const STACK_RULE = DATA.stack_rule || { players: 4, seconds: 10 };
 stackGroup.label = `CT stacks — ${STACK_RULE.players}+ CTs in one area for ${STACK_RULE.seconds}s+ (every one)`;
@@ -1396,11 +1616,12 @@ stackGroup.label = `CT stacks — ${STACK_RULE.players}+ CTs in one area for ${S
   o.value = String(s.id);
   o.textContent = s.label;
   (s.kind === "defense" ? defGroup : s.kind === "stack" ? stackGroup
-    : s.kind === "retake" ? retakeGroup : stratSel).appendChild(o);
+    : s.kind === "retake" ? retakeGroup : s.kind === "take" ? takeGroup : stratSel).appendChild(o);
 });
 if (stackGroup.children.length) stratSel.appendChild(stackGroup);
 if (retakeGroup.children.length) stratSel.appendChild(retakeGroup);
 if (defGroup.children.length) stratSel.appendChild(defGroup);
+if (takeGroup.children.length) stratSel.appendChild(takeGroup);
 
 const plot = document.getElementById("plot");
 const tip = document.getElementById("tip");
@@ -1550,9 +1771,11 @@ function drawThrows(p, focus) {
         "stroke-opacity": 0.55, class: "bg" }));
       tg.appendChild(svgEl("polyline", { points: pts, fill: "none", stroke: col, "stroke-width": 2,
         "stroke-dasharray": "7 4", class: "fg" }));
-      // wide invisible stroke so the path is easy to hover
+      // wide invisible stroke so the path is easy to hover. Only when pinned:
+      // its own pointer-events beats the group's "none", so on a hover preview
+      // it stole the pointer from the utility and the preview flickered.
       tg.appendChild(svgEl("polyline", { points: pts, fill: "none", stroke: "transparent", "stroke-width": 12,
-        "pointer-events": "stroke" }));
+        "pointer-events": live ? "stroke" : "none" }));
     }
     if (t.land) tg.appendChild(svgEl("circle", { cx: t.land[0]*sx, cy: t.land[1]*sy, r: 4, fill: col,
       stroke: "#000", "stroke-width": 1.5, class: "land" }));
@@ -1567,9 +1790,10 @@ function drawThrows(p, focus) {
       }
     }
     if (live) {
-      tg.addEventListener("mouseenter", () => focusThrow(i));
+      // Keep the utility lit while on its throws (they lie on top of its circle).
+      tg.addEventListener("mouseenter", () => { keepHover(p); focusThrow(i); });
       tg.addEventListener("mousemove", e => placeTip(e, throwContextTip(p, t)));
-      tg.addEventListener("mouseleave", () => { tip.style.display = "none"; focusThrow(null); });
+      tg.addEventListener("mouseleave", () => { tip.style.display = "none"; focusThrow(null); hoverUtil(p, false, "throws"); });
       tg.addEventListener("click", e => { e.stopPropagation(); watchThrow(p, t); });
     }
     g.appendChild(tg);
@@ -1697,8 +1921,29 @@ function unpin() { pinned = null; clearThrows(); showPinned(); markPinned(); }
 // Hover a utility, on the map ("map") or in the list ("list"): dim the radar,
 // hide every other utility, pulse and name this one, light up its list row
 // (fading the rest) and preview its throws. Leaving restores the pinned one.
+// Leaving is deferred by UNHOVER_MS and cancelled by the next enter, so moving
+// between a group's circles, onto a pinned throw path or straight onto another
+// utility never turns the spotlight off for a frame (that was the flicker).
 const WIDE = window.matchMedia("(min-width: 1100px)");
-function hoverUtil(p, on, from) {
+const UNHOVER_MS = 80;
+let hovered = null, unhoverTimer = 0;
+function hoverUtil(p, on, from, now) {
+  if (on) {
+    clearTimeout(unhoverTimer);
+    if (hovered === p) return;  // already lit: nothing to redo
+    if (hovered) setHover(hovered, false);
+    hovered = p;
+    setHover(p, true, from);
+  } else if (hovered === p) {
+    clearTimeout(unhoverTimer);
+    const off = () => { if (hovered === p) { hovered = null; setHover(p, false); } };
+    if (now) off(); else unhoverTimer = setTimeout(off, UNHOVER_MS);
+  }
+}
+// On a throw path: keep the utility lit if it already is, but never light it
+// (that dimmed the whole map every time the pointer crossed a thin path).
+function keepHover(p) { if (hovered === p) clearTimeout(unhoverTimer); }
+function setHover(p, on, from) {
   const list = document.getElementById("list");
   const g = p._g && p._g.isConnected ? p._g : null;
   const li = p._li && p._li.isConnected ? p._li : null;
@@ -1707,8 +1952,9 @@ function hoverUtil(p, on, from) {
   mapbox.classList.toggle("spot", on && !!g);
   if (li) li.classList.toggle("hot", on);
   list.classList.toggle("hovering", on && !!li);
+  // No bring-to-front: every other utility is hidden while isolating, and
+  // moving the node under the pointer makes Chrome re-fire leave / enter.
   if (on) {
-    if (g) g.parentNode.appendChild(g);  // on top of overlapping circles
     if (li && from === "map" && WIDE.matches) li.scrollIntoView({ block: "nearest", behavior: "smooth" });
     if (pinned !== p) drawThrows(p, null);
   } else if (pinned) {
@@ -1716,13 +1962,17 @@ function hoverUtil(p, on, from) {
   } else clearThrows();
 }
 
-// Shared hover/click behaviour for every utility circle.
+// Shared hover/click behaviour for every utility circle. The events go on the
+// utility's <g>, once: mouseenter / mouseleave don't fire when the pointer
+// moves between its circles (a group draws several).
 function attach(c, p, tipFn, grp) {
   p._g = grp;
-  c.addEventListener("mouseenter", () => hoverUtil(p, true, "map"));
-  c.addEventListener("mousemove", e => tipFn(e, p));
-  c.addEventListener("mouseleave", () => { tip.style.display = "none"; hoverUtil(p, false, "map"); });
-  c.addEventListener("click", e => { e.stopPropagation(); pin(p); });
+  if (grp._wired) return;
+  grp._wired = true;
+  grp.addEventListener("mouseenter", () => hoverUtil(p, true, "map"));
+  grp.addEventListener("mousemove", e => tipFn(e, p));
+  grp.addEventListener("mouseleave", () => { tip.style.display = "none"; hoverUtil(p, false, "map"); });
+  grp.addEventListener("click", e => { e.stopPropagation(); pin(p); });
 }
 
 // Big pulsing ring and the utility's name above it, shown while it is hovered.
@@ -1816,6 +2066,7 @@ function render() {
 
   const pts = current();
   plot.innerHTML = "";
+  hovered = null; clearTimeout(unhoverTimer);  // the old nodes are gone
   plot.classList.remove("isolating", "round-focus");
   mapbox.classList.remove("spot");
   const stacks = currentStacks();
@@ -1833,6 +2084,7 @@ function render() {
 
 function renderStrat(s) {
   plot.innerHTML = "";
+  hovered = null; clearTimeout(unhoverTimer);  // the old nodes are gone
   plot.classList.remove("isolating", "round-focus");
   mapbox.classList.remove("spot");
   const pts = (s.points || []).filter(p => typeState[p.type]);
@@ -2291,6 +2543,7 @@ function renderStratList(s, pts) {
       ? "No reaction utility repeats across these execs."
       : s.kind === "stack" ? "No CT utility repeats from stack to stack."
       : s.kind === "retake" ? "No CT utility repeats from retake to retake."
+      : s.kind === "take" ? "No take utility: taken by fights."
       : "No signature utility at these type filters."}</div>`);
     return;
   }
@@ -2465,11 +2718,155 @@ function chord(a, b, c, R) {
   return [a[0] + dx * t0, a[1] + dy * t0, a[0] + dx * t1, a[1] + dy * t1];
 }
 
+// Smoke fill: a smoke floods the open floor around where it popped and stops at walls, like the
+// game. Floor = any radar pixel brighter than WALK_MIN (walls, void and grid lines are near black).
+// The fill takes SMOKE_FILL x the round cloud's area, so in a tight corridor it runs further
+// along it, but never past SMOKE_REACH radii from the pop (walk distance).
+// SMOKE_LUMP is how bumpy the cloud's edge is (fraction of radius).
+const WALK_MIN = 34, SMOKE_SEED = 3, SMOKE_BLOOM = 1.2, SMOKE_STAGES = 8;
+const SMOKE_FILL = 1.5, SMOKE_REACH = 3.0, SMOKE_LUMP = 0.07;
+// Fires: same floor fill, different look per grenade (CT incendiary vs T molotov).
+const FIRE = { inc: { fill: 0.67, reach: 1.6, lump: 0.03, low: 0, spread: 1.2 }, mol: { fill: 1.0, reach: 2.2, lump: 0.12, low: 1.0, spread: 1.8 } };
+let WALK;  // Uint8Array, one per image pixel, 1 = floor; null if the map image can't be read
+function walkMask() {
+  if (WALK !== undefined) return WALK;
+  const img = mapbox.querySelector('img[alt="map"]');
+  if (!img || !img.complete || !img.naturalWidth) return null;  // not loaded yet: try next time
+  try {
+    const W = Math.round(DATA.img_w), H = Math.round(DATA.img_h), cv = document.createElement("canvas");
+    cv.width = W; cv.height = H;
+    const cx = cv.getContext("2d", { willReadFrequently: true });
+    cx.drawImage(img, 0, 0, W, H);
+    const d = cx.getImageData(0, 0, W, H).data, m = new Uint8Array(W * H);
+    for (let i = 0, j = 0; i < m.length; i++, j += 4) m[i] = Math.max(d[j], d[j + 1], d[j + 2]) > WALK_MIN ? 1 : 0;
+    WALK = m;
+  } catch (e) { WALK = null; }
+  return WALK;
+}
+// Floor pixels a smoke at (cx, cy) with radius r fills (image pixels), nearest first: Dijkstra,
+// 16-way (near-Euclidean), no cutting wall corners. null when the map can't be read or the pop
+// isn't near floor.
+function smokeFill(cx, cy, r, o) {
+  o = Object.assign({ fill: SMOKE_FILL, reach: SMOKE_REACH, lump: SMOKE_LUMP, low: 0 }, o || {});
+  const m = walkMask();
+  if (!m) return null;
+  const W = Math.round(DATA.img_w), H = Math.round(DATA.img_h);
+  const floor = (x, y) => x >= 0 && y >= 0 && x < W && y < H && m[y * W + x] === 1;
+  let x0 = Math.round(cx), y0 = Math.round(cy);
+  if (!floor(x0, y0)) {  // popped on a wall line: start from the nearest floor pixel
+    let best = null;
+    for (let dy = -6; dy <= 6; dy++) for (let dx = -6; dx <= 6; dx++)
+      if (floor(x0 + dx, y0 + dy) && (!best || dx * dx + dy * dy < best[2])) best = [x0 + dx, y0 + dy, dx * dx + dy * dy];
+    if (!best) return null;
+    [x0, y0] = best;
+  }
+  // Real smokes are round, billowy clouds: rank pixels by walk distance divided by a gentle
+  // bumpy factor around the pop, so on open floor the cloud is a lumpy circle.
+  const rr = seeded(Math.round(x0 * 1013 + y0 * 7)), p1 = rr() * 6.283, p2 = rr() * 6.283, p3 = rr() * 6.283;
+  const lobe = (x, y) => { const a = Math.atan2(y - y0, x - x0); return 1 + o.lump * (0.6 * Math.sin(5 * a + p1) + 0.4 * Math.sin(8 * a + p2) + o.low * Math.sin(3 * a + p3)); };
+  const want = o.fill * Math.PI * r * r, maxD = r * o.reach;
+  const S = Math.ceil(maxD) + 2, ww = 2 * S + 1, ox = x0 - S, oy = y0 - S;
+  const dist = new Float32Array(ww * ww).fill(Infinity), done = new Uint8Array(ww * ww);
+  const hd = [], hk = [];  // binary min-heap on distance
+  const push = (d, k) => {
+    let i = hd.length; hd.push(d); hk.push(k);
+    while (i > 0) { const p = (i - 1) >> 1; if (hd[p] <= d) break; hd[i] = hd[p]; hk[i] = hk[p]; i = p; }
+    hd[i] = d; hk[i] = k;
+  };
+  const pop = () => {
+    const d = hd[0], k = hk[0], ld = hd.pop(), lk = hk.pop(), n = hd.length;
+    if (n) {
+      let i = 0;
+      for (;;) {
+        let c = 2 * i + 1;
+        if (c >= n) break;
+        if (c + 1 < n && hd[c + 1] < hd[c]) c++;
+        if (hd[c] >= ld) break;
+        hd[i] = hd[c]; hk[i] = hk[c]; i = c;
+      }
+      hd[i] = ld; hk[i] = lk;
+    }
+    return [d, k];
+  };
+  const R2 = Math.SQRT2, R5 = Math.sqrt(5);
+  const DIRS = [[1, 0, 1], [-1, 0, 1], [0, 1, 1], [0, -1, 1], [1, 1, R2], [1, -1, R2], [-1, 1, R2], [-1, -1, R2],
+    [2, 1, R5], [2, -1, R5], [-2, 1, R5], [-2, -1, R5], [1, 2, R5], [1, -2, R5], [-1, 2, R5], [-1, -2, R5]];
+  const cells = [], dists = [];
+  let D = 0;
+  // Seed every floor pixel within SMOKE_SEED of the pop, so a smoke that lands on a radar line
+  // (a ledge or thin wall) spreads to both sides of it.
+  for (let dy = -SMOKE_SEED; dy <= SMOKE_SEED; dy++) for (let dx = -SMOKE_SEED; dx <= SMOKE_SEED; dx++) {
+    const d = Math.hypot(dx, dy), k = (S + dy) * ww + S + dx;
+    if (d <= SMOKE_SEED && floor(x0 + dx, y0 + dy)) { dist[k] = d; push(d / lobe(x0 + dx, y0 + dy), k); }
+  }
+  while (hd.length && cells.length < want) {
+    const [p, k] = pop();
+    if (done[k]) continue;
+    done[k] = 1; cells.push(k); dists.push(p); D = p;
+    const d = dist[k];
+    const lx = k % ww, ly = (k - lx) / ww, gx = ox + lx, gy = oy + ly;
+    for (const [dx, dy, c] of DIRS) {
+      const nx = lx + dx, ny = ly + dy;
+      if (nx < 0 || ny < 0 || nx >= ww || ny >= ww || !floor(gx + dx, gy + dy)) continue;
+      if (Math.abs(dx) === 1 && Math.abs(dy) === 1 && (!floor(gx + dx, gy) || !floor(gx, gy + dy))) continue;
+      const hx = Math.sign(dx), hy = Math.sign(dy);
+      if (Math.abs(dx) === 2 && (!floor(gx + hx, gy) || !floor(gx + hx, gy + dy))) continue;
+      if (Math.abs(dy) === 2 && (!floor(gx, gy + hy) || !floor(gx + dx, gy + hy))) continue;
+      const nk = ny * ww + nx, nd = d + c;
+      if (nd > maxD || nd >= dist[nk]) continue;
+      dist[nk] = nd; push(nd / lobe(gx + dx, gy + dy), nk);
+    }
+  }
+  return { cells, dists, done, ww, ox, oy, D };
+}
+// The fill as two images in image pixels: a soft white shape (for the smoke mask) and its edge
+// in `col` (the outline). Returns { x, y, w, h, fill, edge } with data URLs.
+function smokeImages(F, col) {
+  const { cells, dists, done, ww, ox, oy, D } = F, PAD = 3;
+  let x0 = ww, y0 = ww, x1 = 0, y1 = 0;
+  for (const k of cells) { const x = k % ww, y = (k - x) / ww; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+  const w = x1 - x0 + 1 + 2 * PAD, h = y1 - y0 + 1 + 2 * PAD;
+  const mk = () => { const c = document.createElement("canvas"); c.width = w; c.height = h; return c; };
+  const shape = mk(), edge = mk(), sc = shape.getContext("2d"), ec = edge.getContext("2d");
+  const sd = sc.createImageData(w, h), ed = ec.createImageData(w, h);
+  const rgb = [parseInt(col.slice(1, 3), 16), parseInt(col.slice(3, 5), 16), parseInt(col.slice(5, 7), 16)];
+  const isIn = (x, y) => x >= 0 && y >= 0 && x < ww && y < ww && done[y * ww + x] === 1;
+  for (let i = 0; i < cells.length; i++) {
+    const k = cells[i], x = k % ww, y = (k - x) / ww, j = ((y - y0 + PAD) * w + (x - x0 + PAD)) * 4;
+    sd.data[j] = sd.data[j + 1] = sd.data[j + 2] = sd.data[j + 3] = 255;
+    if (!isIn(x + 1, y) || !isIn(x - 1, y) || !isIn(x, y + 1) || !isIn(x, y - 1)) {
+      ed.data[j] = rgb[0]; ed.data[j + 1] = rgb[1]; ed.data[j + 2] = rgb[2]; ed.data[j + 3] = 255;
+    }
+  }
+  sc.putImageData(sd, 0, 0); ec.putImageData(ed, 0, 0);
+  // Stage images: the soft white shape of only the cells within each fraction of the walk
+  // distance. Cells are in distance order, so each stage is a prefix of `cells`. The last
+  // stage is the full fill.
+  const soft = mk(), fc = soft.getContext("2d");
+  fc.filter = "blur(1.2px)";  // soft edge where supported; hard edge elsewhere
+  const stages = [];
+  for (let s = 0; s < SMOKE_STAGES; s++) {
+    const threshold = D * (s + 1) / SMOKE_STAGES;
+    let count = cells.length;
+    for (let i = 0; i < cells.length; i++) if (dists[i] > threshold) { count = i; break; }
+    const sd2 = sc.createImageData(w, h);
+    for (let i = 0; i < count; i++) {
+      const k = cells[i], x = k % ww, y = (k - x) / ww, j = ((y - y0 + PAD) * w + (x - x0 + PAD)) * 4;
+      sd2.data[j] = sd2.data[j + 1] = sd2.data[j + 2] = sd2.data[j + 3] = 255;
+    }
+    sc.putImageData(sd2, 0, 0);
+    fc.clearRect(0, 0, w, h);
+    fc.drawImage(shape, 0, 0);
+    stages.push(soft.toDataURL());
+  }
+  return { x: ox + x0 - PAD, y: oy + y0 - PAD, w, h, fill: stages[SMOKE_STAGES - 1], edge: edge.toDataURL(), stages };
+}
+
 function openReplay(key, hl) {
   const r = replays()[key];
   if (!r) return;
   tip.style.display = "none";
-  if (pinned) hoverUtil(pinned, false, "list");
+  if (hovered) hoverUtil(hovered, false, "list", true);
   RP.key = key; RP.r = r; RP.hl = hl; RP.t = 0; RP.feedSig = null;  // null: always redraw the feed
   RP.dur = (r.n - 1) * r.dt;
   buildReplay(r);
@@ -2492,6 +2889,47 @@ function markPlaying() {
     el.classList.toggle("playing", el.dataset.key === RP.key);
 }
 
+// Draw the held item + remaining utility above a player as small SVG icon images.
+// Rebuilt only when the content changes (signature: active stem + pocket items).
+function setHoldLabel(P, i, alive) {
+  const r = RP.r;
+  const heldName = r.weapons[rle(P.p.w, i)] || "";
+  const run = P.p.hold ? rle(P.p.hold, i) : null;
+  const items = (run && Array.isArray(run.items)) ? run.items : [];
+  const heldStem = DATA.icon_names[heldName.toLowerCase()] || null;
+  const sig = `${heldStem}|${JSON.stringify(items)}`;
+  if (!alive) { P.holdG.style.display = "none"; P._holdSig = null; return; }
+  const parts = [];
+  if (heldStem && DATA.icons[heldStem]) parts.push({ stem: heldStem, count: null });
+  for (const [stem, c] of items) if (DATA.icons[stem]) parts.push({ stem, count: c > 1 ? "\u00d7" + c : null });
+  if (!parts.length) { P.holdG.style.display = "none"; P._holdSig = sig; return; }
+  const H = 11, GAP = 4;
+  let totalW = -GAP;
+  for (const part of parts) {
+    const ic = DATA.icons[part.stem];
+    const w = H * (ic.a || 1);
+    totalW += w + GAP + (part.count ? 4 + part.count.length * 5.6 : 0);
+  }
+  if (sig === P._holdSig) return;
+  P.holdG.innerHTML = "";
+  let x = -totalW / 2;
+  const yTop = -37, midY = yTop + H / 2;
+  for (const part of parts) {
+    const ic = DATA.icons[part.stem];
+    const w = H * (ic.a || 1);
+    P.holdG.appendChild(svgEl("image", { x: x.toFixed(1), y: yTop, width: w.toFixed(1), height: H, href: ic.uri }));
+    if (part.count) {
+      const t = svgEl("text", { x: (x + w + 3).toFixed(1), y: midY, class: "sup", "font-size": 9 });
+      t.setAttribute("dominant-baseline", "central");
+      t.textContent = part.count;
+      P.holdG.appendChild(t);
+    }
+    x += w + GAP + (part.count ? 4 + part.count.length * 5.6 : 0);
+  }
+  P.holdG.style.display = "inline";
+  P._holdSig = sig;
+}
+
 function isHl(u) {
   const hl = RP.hl;
   return !!hl && u.type === hl.type && hl.items.some(h => h.by === u.by && h.tsec != null && u.t0 != null &&
@@ -2511,6 +2949,12 @@ function buildReplay(r) {
   const heCol = f => f < 0.12 ? "#fffbeb" : f < 0.3 ? "#fde047" : f < 0.5 ? "#f59e0b" : f < 0.7 ? "#ea580c" : "#991b1b";
   grad("rpHeBlast", [0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.85, 1].map(f => [f, heCol(f), (0.85 * heShare(f)).toFixed(3)]));
   grad("rpHeHole", [[0, "#000", 1], [0.55, "#000", 0.95], [0.8, "#000", 0.5], [1, "#000", 0]]);
+  grad("rpSmkPuffCT", [[0, "#e9eff5", 1], [0.55, "#c3cfdb", 0.95], [1, "#9fb0c2", 0]]);
+  grad("rpSmkPuffT", [[0, "#efe7d8", 1], [0.55, "#d6c9b0", 0.95], [1, "#b8a789", 0]]);
+  grad("rpFireMol", [[0, "#fef9c3", 1], [0.35, "#fde047", 0.95], [0.7, "#f97316", 0.8], [1, "#b91c1c", 0]]);
+  grad("rpFireInc", [[0, "#fff7ed", 1], [0.35, "#fdba74", 0.95], [0.7, "#f97316", 0.75], [1, "#2563eb", 0]]);
+  grad("rpFireSmkMol", [[0, "#1c1917", 0.55], [1, "#1c1917", 0]]);
+  grad("rpFireSmkInc", [[0, "#e5e7eb", 0.3], [1, "#e5e7eb", 0]]);
   const L = { util: svgEl("g", {}), bomb: svgEl("g", {}), shots: svgEl("g", {}), trails: svgEl("g", {}),
               players: svgEl("g", {}), fx: svgEl("g", {}), top: svgEl("g", {}) };
   for (const k in L) rpSvg.appendChild(L[k]);
@@ -2537,18 +2981,48 @@ function buildReplay(r) {
     if (u.type === "smoke" || u.type === "molotov") {
       U.area = svgEl("g", { display: "none" });
       if (u.type === "smoke") {
-        // The cloud is a few overlapping puffs; bullets cut holes through it (mask).
+        // The cloud fills the floor around the pop up to the walls (smokeFill), drawn as puffs
+        // inside that shape; bullets cut holes through it (mask). Falls back to a round cloud.
+        const ctSmoke = (u.own || u.side) === "CT";
         const id = `rpSmk${idx}`;
+        const F = smokeFill(u.land[0], u.land[1], u.r || 10);
+        const im = F && smokeImages(F, U.hl ? "#ffffff" : col);
         const mask = svgEl("mask", { id, maskUnits: "userSpaceOnUse", x: 0, y: 0, width: 1000, height: 1000 });
-        mask.appendChild(svgEl("rect", { x: 0, y: 0, width: 1000, height: 1000, fill: "#fff" }));
+        const imBox = im && { x: im.x * sx, y: im.y * sy, width: im.w * sx, height: im.h * sy, preserveAspectRatio: "none" };
+        const maskImg = im ? svgEl("image", Object.assign({ href: im.stages[0] }, imBox))
+                           : svgEl("rect", { x: 0, y: 0, width: 1000, height: 1000, fill: "#fff" });
+        mask.appendChild(maskImg);
+        if (im) { U.maskImg = maskImg; U.stages = im.stages; U.stage = 0; }
         const holeG = svgEl("g", {});
         mask.appendChild(holeG);
         defs.appendChild(mask);
         U.area.setAttribute("mask", `url(#${id})`);
-        U.puffs = [[0, 0, 0.9, "#c3cbd4"]];
-        for (let k = 0; k < 7; k++) {
-          const ang = (k / 7 + rnd() * 0.08) * 2 * Math.PI, d = R * (0.3 + 0.15 * rnd());
-          U.puffs.push([Math.cos(ang) * d, Math.sin(ang) * d, 0.42 + 0.1 * rnd(), k % 2 ? "#d5dbe2" : "#b4bdc8"]);
+        // Furthest the cloud reaches (viewBox units): bounds bullet holes, HE hits and the bloom.
+        U.fillR = im ? Math.max(R, (F.D * (1 + SMOKE_LUMP) + 3) * Math.max(sx, sy)) : R;
+        if (im) {
+          // Fade to grey over the smoke's life: saturate is driven in the frame update.
+          const sat = svgEl("filter", { id: `rpSmkSat${idx}`, filterUnits: "userSpaceOnUse", x: 0, y: 0, width: 1000, height: 1000 });
+          U.sat = svgEl("feColorMatrix", { type: "saturate", values: "1" });
+          sat.appendChild(U.sat);
+          defs.appendChild(sat);
+          U.satV = 1;
+          U.area.setAttribute("filter", `url(#rpSmkSat${idx})`);
+          // Bloom: the mask image is swapped to a stage of the fill as the cloud grows along the floor.
+          U.area.appendChild(svgEl("rect", Object.assign({ fill: ctSmoke ? "#b4c1cf" : "#c8bba0" }, imBox)));
+          U.edge = svgEl("image", Object.assign({ href: im.edge, opacity: U.hl ? 1 : 0.85, display: "none" }, imBox));
+        }
+        U.puffs = im ? [] : [[0, 0, 0.9, "#c3cbd4"]];
+        const nPuff = im ? Math.min(40, Math.max(10, Math.round(F.cells.length / (Math.PI * (u.r || 10) ** 2) * 14))) : 7;
+        for (let k = 0; k < nPuff; k++) {
+          let dx, dy;
+          if (im) {  // texture: puffs on random floor pixels of the fill
+            const c = F.cells[Math.floor(rnd() * F.cells.length)], lx = c % F.ww, ly = (c - lx) / F.ww;
+            dx = (F.ox + lx) * sx - X; dy = (F.oy + ly) * sy - Y;
+          } else {
+            const ang = (k / 7 + rnd() * 0.08) * 2 * Math.PI, d = R * (0.3 + 0.15 * rnd());
+            dx = Math.cos(ang) * d; dy = Math.sin(ang) * d;
+          }
+          U.puffs.push([dx, dy, (im ? 0.30 : 0.42) + (im ? 0.14 : 0.1) * rnd(), im ? (ctSmoke ? "url(#rpSmkPuffCT)" : "url(#rpSmkPuffT)") : (k % 2 ? "#d5dbe2" : "#b4bdc8")]);
         }
         U.puffs = U.puffs.map(([dx, dy, pr, fill]) => {
           const c = svgEl("circle", { cx: X + dx, cy: Y + dy, r: R * pr, fill });
@@ -2559,7 +3033,7 @@ function buildReplay(r) {
         U.holes = [];
         if (u.t1 != null && u.t2 != null) for (const s of shots) {
           if (s.t < u.t1 || s.t >= u.t2) continue;
-          const e = shotEnd(s), ch = chord([s.a[0] * sx, s.a[1] * sy], [e[0] * sx, e[1] * sy], [X, Y], R * 0.95);
+          const e = shotEnd(s), ch = chord([s.a[0] * sx, s.a[1] * sy], [e[0] * sx, e[1] * sy], [X, Y], U.fillR * 0.98);
           if (!ch) continue;
           const ln = svgEl("line", { x1: ch[0], y1: ch[1], x2: ch[2], y2: ch[3], stroke: "#000",
             "stroke-linecap": "round", display: "none" });
@@ -2574,35 +3048,91 @@ function buildReplay(r) {
           if (h.type !== "he" || h.t1 == null || h.t1 < u.t1 || h.t1 >= u.t2) continue;
           const hp = (h.path && h.path.length) ? h.path[h.path.length - 1].slice(-1)[0] : h.land;
           const hx = hp[0] * sx, hy = hp[1] * sy;
-          if (Math.hypot(hx - X, hy - Y) > R + heR * 0.8) continue;
+          if (Math.hypot(hx - X, hy - Y) > U.fillR + heR * 0.8) continue;
           const c = svgEl("circle", { cx: hx, cy: hy, r: heR, fill: "url(#rpHeHole)", display: "none" });
           holeG.appendChild(c);
           U.blasts.push({ t: h.t1, c, r: heR });
         }
-        U.poof = ring(R, { stroke: "#e5e7eb", "stroke-width": 3, display: "none" });
+        U.poof = im ? null : ring(R, { stroke: "#e5e7eb", "stroke-width": 3, display: "none" });
       } else {
-        // Fire spreads out from where it landed: flames light up by distance.
-        U.flames = [{ dx: 0, dy: 0, fr: R * 0.28, at: 0, ph: 0 }];
-        for (let k = 0; k < 16; k++) {
-          const ang = rnd() * 2 * Math.PI, d = R * 0.78 * Math.sqrt(rnd());
-          U.flames.push({ dx: Math.cos(ang) * d, dy: Math.sin(ang) * d, fr: R * (0.16 + 0.1 * rnd()), at: d / R, ph: rnd() * 6 });
-        }
-        U.flames.sort((a, b) => a.at - b.at);
-        U.base = svgEl("circle", { cx: X, cy: Y, r: 1, fill: "#ea580c", "fill-opacity": 0.45 });
-        U.area.insertBefore(U.base, U.area.firstChild);
-        for (const F of U.flames) {
-          F.c = svgEl("circle", { cx: X + F.dx, cy: Y + F.dy, r: F.fr, fill: F.ph % 2 > 1 ? "#f97316" : (F.ph > 3 ? "#dc2626" : "#fb923c") });
-          U.area.appendChild(F.c);
+        // Fire spreads out over the floor (smokeFill): flames light up by distance from the pop.
+        const kind = u.fk || (u.side === "CT" ? "inc" : "mol"), K = FIRE[kind];
+        const F = smokeFill(u.land[0], u.land[1], u.r || 10, K);
+        const im = F && smokeImages(F, kind === "inc" ? "#60a5fa" : (U.hl ? "#ffffff" : "#fb923c"));
+        if (im) {
+          const id = `rpFire${idx}`;
+          const mask = svgEl("mask", { id, maskUnits: "userSpaceOnUse", x: 0, y: 0, width: 1000, height: 1000 });
+          const imBox = { x: im.x * sx, y: im.y * sy, width: im.w * sx, height: im.h * sy, preserveAspectRatio: "none" };
+          const maskImg = svgEl("image", Object.assign({ href: im.stages[0] }, imBox));
+          mask.appendChild(maskImg);
+          const holeG = svgEl("g", {});
+          mask.appendChild(holeG);
+          defs.appendChild(mask);
+          U.area.setAttribute("mask", `url(#${id})`);
+          U.maskImg = maskImg; U.stages = im.stages; U.stage = 0; U.bloom = K.spread;
+          U.area.appendChild(svgEl("rect", Object.assign({ fill: kind === "inc" ? "#f97316" : "#ea580c",
+            "fill-opacity": kind === "inc" ? 0.35 : 0.5 }, imBox)));
+          // Flames: a circle per random floor pixel of the fill.
+          U.flames = [];
+          const nFl = Math.min(50, Math.max(14, Math.round(F.cells.length / (Math.PI * (u.r || 10) ** 2) * 18)));
+          for (let k = 0; k < nFl; k++) {
+            const c = F.cells[Math.floor(rnd() * F.cells.length)], lx = c % F.ww, ly = (c - lx) / F.ww;
+            const dx = (F.ox + lx) * sx - X, dy = (F.oy + ly) * sy - Y;
+            const fr = R * (kind === "inc" ? 0.14 + 0.06 * rnd() : 0.16 + 0.12 * rnd());
+            const ph = rnd() * 6;
+            const fc = svgEl("circle", { cx: X + dx, cy: Y + dy, r: fr, fill: kind === "inc" ? "url(#rpFireInc)" : "url(#rpFireMol)" });
+            U.area.appendChild(fc);
+            U.flames.push({ c: fc, fr, ph });
+          }
+          // Smoke haze: a few puffs drifting over the base.
+          U.haze = [];
+          for (let k = 0; k < 5; k++) {
+            const c = F.cells[Math.floor(rnd() * F.cells.length)], lx = c % F.ww, ly = (c - lx) / F.ww;
+            const x = (F.ox + lx) * sx, y = (F.oy + ly) * sy;
+            const hc = svgEl("circle", { cx: x, cy: y, r: R * 0.55, fill: kind === "inc" ? "url(#rpFireSmkInc)" : "url(#rpFireSmkMol)" });
+            U.area.appendChild(hc);
+            U.haze.push({ c: hc, x, y, ph: rnd() * 6 });
+          }
+          U.edge = svgEl("image", Object.assign({ href: im.edge, opacity: kind === "inc" ? 1 : 0.6, display: "none" }, imBox));
+          // Pop: incendiary = a white-blue flash; molotov = glass-shatter shards.
+          U.pop = { kind, els: [] };
+          if (kind === "inc") {
+            const flash = svgEl("circle", { cx: X, cy: Y, r: R * 0.3, fill: "#e0f2fe", display: "none" });
+            U.pop.els.push({ kind: "flash", el: flash });
+          } else {
+            for (let k = 0; k < 8; k++) {
+              const ang = (k / 8) * 2 * Math.PI + rnd() * 0.5;
+              const ln = svgEl("line", { x1: X, y1: Y, x2: X + Math.cos(ang) * R * 0.2, y2: Y + Math.sin(ang) * R * 0.2,
+                stroke: "#e0f2fe", "stroke-width": 1.5, "stroke-linecap": "round", display: "none" });
+              U.pop.els.push({ kind: "shard", el: ln, ang });
+            }
+          }
+        } else {
+          // Fire spreads out from where it landed: flames light up by distance.
+          U.flames = [{ dx: 0, dy: 0, fr: R * 0.28, at: 0, ph: 0 }];
+          for (let k = 0; k < 16; k++) {
+            const ang = rnd() * 2 * Math.PI, d = R * 0.78 * Math.sqrt(rnd());
+            U.flames.push({ dx: Math.cos(ang) * d, dy: Math.sin(ang) * d, fr: R * (0.16 + 0.1 * rnd()), at: d / R, ph: rnd() * 6 });
+          }
+          U.flames.sort((a, b) => a.at - b.at);
+          U.base = svgEl("circle", { cx: X, cy: Y, r: 1, fill: "#ea580c", "fill-opacity": 0.45 });
+          U.area.insertBefore(U.base, U.area.firstChild);
+          for (const F of U.flames) {
+            F.c = svgEl("circle", { cx: X + F.dx, cy: Y + F.dy, r: F.fr, fill: F.ph % 2 > 1 ? "#f97316" : (F.ph > 3 ? "#dc2626" : "#fb923c") });
+            U.area.appendChild(F.c);
+          }
         }
       }
       L.util.appendChild(U.area);
+      if (U.pop) for (const e of U.pop.els) L.util.appendChild(e.el);
       if (U.poof) L.util.appendChild(U.poof);
       // Time left: a ring that empties, and the seconds in the middle.
-      U.outline = ring(R, { stroke: U.hl ? "#fff" : col, "stroke-width": U.hl ? 3 : 1, display: "none" });
+      U.outline = U.edge || ring(R, { stroke: U.hl ? "#fff" : col, "stroke-width": U.hl ? 3 : 1, display: "none" });
       U.timer = ring(R + 4, { stroke: u.type === "smoke" ? "#e5e7eb" : "#fdba74", "stroke-width": 2.5,
         transform: `rotate(-90 ${X} ${Y})`, display: "none" });
       U.ttxt = svgEl("text", { x: X, y: Y + 4, class: "sup", "font-size": 12, display: "none" });
-      for (const e of [U.outline, U.timer, U.ttxt]) L.util.appendChild(e);
+      for (const e of [U.outline, U.ttxt]) L.util.appendChild(e);
+      if (!U.stages) L.util.appendChild(U.timer);
     } else {
       if (u.type === "he") {
         // Explosion: a fireball whose brightness follows the damage falloff (hot core, almost
@@ -2682,9 +3212,10 @@ function buildReplay(r) {
       x.appendChild(svgEl("line", { x1: a, y1: b, x2: c, y2: d, stroke: "#000", "stroke-width": 5 }));
       x.appendChild(svgEl("line", { x1: a, y1: b, x2: c, y2: d, stroke: col, "stroke-width": 2.5 }));
     }
+    const holdG = svgEl("g", { display: "none" });
     const lbl = svgEl("text", { x: 0, y: -14, class: "sup", "font-size": 12 });
     lbl.textContent = p.name;
-    for (const e of [coneG, blind, ring, body, hit, x, lbl, bt]) g.appendChild(e);
+    for (const e of [coneG, blind, ring, body, hit, x, holdG, lbl, bt]) g.appendChild(e);
     body.addEventListener("mousemove", e => {
       const i = Math.min(Math.floor(RP.t / RP.r.dt), RP.r.n - 1);
       placeTip(e, `<b style="color:${col}">${esc(p.name)}</b> (${p.side})${p.team ? " · " + esc(p.team) : ""}<br>` +
@@ -2692,7 +3223,7 @@ function buildReplay(r) {
     });
     body.addEventListener("mouseleave", () => { tip.style.display = "none"; });
     L.players.appendChild(g);
-    const P = { p, g, coneG, blind, hit, bt, body, x, lbl, blinds: blinds[p.name] || [], hl: hlBy.has(p.name),
+    const P = { p, g, coneG, blind, hit, bt, holdG, body, x, lbl, _holdSig: null, _chipIcon: null, blinds: blinds[p.name] || [], hl: hlBy.has(p.name),
                 dmg: damage.filter(d => d.who === p.name).sort((a, b) => a.t - b.t) };
     els.players.push(P);
     // Damage numbers that float up from the player.
@@ -2734,8 +3265,10 @@ function buildReplay(r) {
       const c = document.createElement("div");
       c.className = "pc" + (P.hl ? " hl" : "");
       c.style.setProperty("--c", SIDE_COL[side]);
-      c.innerHTML = `<u></u><i></i><span><b>${esc(P.p.name)}</b><em></em></span>`;
-      P.chip = c; P.hpEl = c.querySelector("i"); P.lossEl = c.querySelector("u"); P.wpEl = c.querySelector("em");
+      c.innerHTML = `<u></u><i></i><span><b>${esc(P.p.name)}</b><em class="wph"><span class="btxt" style="display:none;color:#fde047;margin-right:4px"></span><img alt="" height="12"><span class="wword"></span><span class="hpnum">100</span></em></span>`;
+      P.chip = c; P.hpEl = c.querySelector("i"); P.lossEl = c.querySelector("u");
+      P.wpImg = c.querySelector("em img"); P.wWord = c.querySelector(".wword");
+      P.hpNum = c.querySelector(".hpnum"); P.blindTag = c.querySelector(".btxt");
       row.appendChild(c);
     }
     roster.appendChild(row);
@@ -2792,7 +3325,27 @@ function rpDraw(t) {
     P.chip.classList.toggle("dead", !alive);
     const w = `${Math.min(100, hp)}%`;
     P.hpEl.style.width = w; P.lossEl.style.width = w;
-    P.wpEl.textContent = alive ? (left > 0 ? `blind ${left.toFixed(1)}s · ` : "") + (r.weapons[rle(P.p.w, i)] || "") + ` ${hp}` : "dead";
+    const wName = r.weapons[rle(P.p.w, i)] || "";
+    const stem = DATA.icon_names[wName.toLowerCase()];
+    P.blindTag.style.display = alive && left > 0 ? "inline" : "none";
+    if (alive && left > 0) P.blindTag.textContent = `blind ${left.toFixed(1)}s ·`;
+    if (!alive) {
+      P.wpImg.style.display = "none"; P.wWord.style.display = "none"; P.hpNum.textContent = "dead";
+    } else {
+      const ic = stem && DATA.icons[stem] ? DATA.icons[stem] : null;
+      if (ic) {
+        P.wpImg.style.display = "inline";
+        if (P._chipIcon !== wName) { P.wpImg.src = ic.uri; P._chipIcon = wName; }
+        P.wWord.style.display = "none";
+      } else {
+        P.wpImg.style.display = "none";
+        P.wWord.style.display = wName ? "inline" : "none";
+        if (P._chipIcon !== wName) { P.wWord.textContent = wName; P._chipIcon = wName; }
+      }
+      P.hpNum.textContent = String(Math.round(hp));
+    }
+    // What the player is holding right now: active item plus remaining utility, as icons.
+    setHoldLabel(P, i, alive);
   }
 
   for (const U of E.util) {
@@ -2814,14 +3367,24 @@ function rpDraw(t) {
     if (U.area) {
       const on = u.t1 != null && u.t2 != null && t >= u.t1 && t < u.t2;
       for (const e of [U.area, U.outline, U.timer, U.ttxt]) e.style.display = on ? "inline" : "none";
+      if (U.edge) U.edge.style.display = on && age >= (U.bloom || SMOKE_BLOOM) ? "inline" : "none";
       if (on) {
         const fade = Math.min(1, (u.t2 - t) / 1.5), left = u.t2 - t, total = Math.max(0.1, u.t2 - u.t1);
         if (U.puffs) {
-          // Smoke: blooms out with a little overshoot, then settles.
-          const k = Math.min(1, age / 0.9), grow = k < 1 ? 0.3 + 0.8 * Math.sin(k * Math.PI / 2) * (1 + 0.15 * Math.sin(k * Math.PI)) : 1;
-          for (const P of U.puffs) {
-            P.c.setAttribute("cx", (U.X + P.dx * grow).toFixed(1)); P.c.setAttribute("cy", (U.Y + P.dy * grow).toFixed(1));
-            P.c.setAttribute("r", (U.R * P.pr * grow).toFixed(1));
+          if (U.stages) {
+            // Bloom grows along the floor: swap the mask image to the next stage of the fill.
+            const st = Math.min(SMOKE_STAGES - 1, Math.floor(age / SMOKE_BLOOM * SMOKE_STAGES));
+            if (st !== U.stage) { U.stage = st; U.maskImg.setAttribute("href", U.stages[st]); }
+            // Fade to grey over the smoke's life.
+            const f = Math.min(1, Math.max(0, age / total)), sv = 1 - 0.85 * Math.pow(f, 1.5);
+            if (Math.abs(sv - U.satV) > 0.02) { U.satV = sv; U.sat.setAttribute("values", sv.toFixed(2)); }
+          } else {
+            // Round fallback: blooms out with a little overshoot, then settles.
+            const k = Math.min(1, age / 0.9), grow = k < 1 ? 0.3 + 0.8 * Math.sin(k * Math.PI / 2) * (1 + 0.15 * Math.sin(k * Math.PI)) : 1;
+            for (const P of U.puffs) {
+              P.c.setAttribute("cx", (U.X + P.dx * grow).toFixed(1)); P.c.setAttribute("cy", (U.Y + P.dy * grow).toFixed(1));
+              P.c.setAttribute("r", (U.R * P.pr * grow).toFixed(1));
+            }
           }
           U.area.setAttribute("opacity", (0.78 * fade).toFixed(2));
           for (const H of U.holes) {
@@ -2839,15 +3402,28 @@ function rpDraw(t) {
             B.c.setAttribute("r", (B.r * k).toFixed(1));
           }
         } else {
-          // Fire: spreads out over MOLLY_SPREAD seconds and flickers.
-          const spread = Math.min(1, age / MOLLY_SPREAD + 0.05);
-          U.base.setAttribute("r", (U.R * 0.85 * Math.sqrt(spread)).toFixed(1));
-          for (const F of U.flames) {
-            const lit = F.at <= spread;
-            F.c.style.display = lit ? "inline" : "none";
-            if (lit) F.c.setAttribute("r", (F.fr * (0.8 + 0.25 * Math.sin(t * 13 + F.ph * 5))).toFixed(1));
+          if (U.stages) {
+            // Fire spreads along the floor: swap the mask image to the next stage.
+            const st = Math.min(SMOKE_STAGES - 1, Math.floor(age / U.bloom * SMOKE_STAGES));
+            if (st !== U.stage) { U.stage = st; U.maskImg.setAttribute("href", U.stages[st]); }
+            const mol = U.pop && U.pop.kind === "mol";
+            for (const F of U.flames) {
+              const fr = mol ? 0.7 + 0.4 * Math.sin(t * 17 + F.ph * 5) : 0.8 + 0.25 * Math.sin(t * 13 + F.ph * 5);
+              F.c.setAttribute("r", (F.fr * fr).toFixed(1));
+            }
+            for (const H of U.haze) H.c.setAttribute("cy", (H.y - 3 * Math.sin(t * 0.8 + H.ph)).toFixed(1));
+            U.area.setAttribute("opacity", (0.75 * fade).toFixed(2));
+          } else {
+            // Fire: spreads out over MOLLY_SPREAD seconds and flickers.
+            const spread = Math.min(1, age / MOLLY_SPREAD + 0.05);
+            U.base.setAttribute("r", (U.R * 0.85 * Math.sqrt(spread)).toFixed(1));
+            for (const F of U.flames) {
+              const lit = F.at <= spread;
+              F.c.style.display = lit ? "inline" : "none";
+              if (lit) F.c.setAttribute("r", (F.fr * (0.8 + 0.25 * Math.sin(t * 13 + F.ph * 5))).toFixed(1));
+            }
+            U.area.setAttribute("opacity", (0.7 * fade).toFixed(2));
           }
-          U.area.setAttribute("opacity", (0.7 * fade).toFixed(2));
         }
         const C = 2 * Math.PI * (U.R + 4);
         U.timer.setAttribute("stroke-dasharray", `${(C * left / total).toFixed(1)} ${C.toFixed(1)}`);
@@ -2901,6 +3477,24 @@ function rpDraw(t) {
         if (ron) e.setAttribute("opacity", (1 - rk * rk).toFixed(2));
       }
       shown = shown || (age >= 0 && age < 3);
+    }
+    if (U.pop) {
+      const k = U.pop.kind === "inc" ? age / 0.25 : age / 0.35;
+      const pon = k >= 0 && k < 1;
+      for (const e of U.pop.els) {
+        e.el.style.display = pon ? "inline" : "none";
+        if (!pon) continue;
+        if (e.kind === "flash") {
+          e.el.setAttribute("r", (U.R * (0.3 + 0.9 * k)).toFixed(1));
+          e.el.setAttribute("fill-opacity", (0.9 * (1 - k)).toFixed(2));
+        } else {
+          const x1 = U.X + Math.cos(e.ang) * U.R * 0.2 * k, y1 = U.Y + Math.sin(e.ang) * U.R * 0.2 * k;
+          const x2 = U.X + Math.cos(e.ang) * U.R * (0.25 + 0.9 * k), y2 = U.Y + Math.sin(e.ang) * U.R * (0.25 + 0.9 * k);
+          e.el.setAttribute("x1", x1.toFixed(1)); e.el.setAttribute("y1", y1.toFixed(1));
+          e.el.setAttribute("x2", x2.toFixed(1)); e.el.setAttribute("y2", y2.toFixed(1));
+          e.el.setAttribute("stroke-opacity", (1 - k).toFixed(2));
+        }
+      }
     }
     if (U.label) { U.label.style.display = shown ? "inline" : "none"; U.ring.style.display = shown ? "inline" : "none"; }
   }
@@ -2956,11 +3550,17 @@ function rpDraw(t) {
   const sig = feed.map(k => k.t).join(",");
   if (sig !== RP.feedSig) {
     RP.feedSig = sig;
-    document.getElementById("rpFeed").innerHTML = feed.map(k =>
-      `<div class="kf${k.whos && r[k.whos === "T" ? "t" : "ct"] === DATA.team ? " mine" : ""}">` +
-      `<span style="color:${SIDE_COL[k.bys] || "#ddd"}">${esc(k.by || "world")}</span> ` +
-      `<span class="muted">${esc(k.wpn || "")}${k.hs ? " ◎" : ""}</span> ` +
-      `<span style="color:${SIDE_COL[k.whos] || "#ddd"}">${esc(k.who || "?")}</span></div>`).join("");
+    document.getElementById("rpFeed").innerHTML = feed.map(k => {
+      const w = String(k.wpn || "").toLowerCase();
+      const stem = DATA.icon_names[w];
+      const ic = stem && DATA.icons[stem] ? DATA.icons[stem] : null;
+      const iconHtml = ic ? `<img src="${ic.uri}" alt="" style="height:16px;width:${(16 * (ic.a || 1)).toFixed(1)}px">` : "";
+      const flagHtml = (k.fl || []).map(s => { const f = DATA.icons[s]; return f ? `<img src="${f.uri}" alt="" title="${s}" style="height:16px;width:${(16 * (f.a || 1)).toFixed(1)}px">` : ""; }).join("");
+      return `<div class="kf${k.bys && r[k.bys === "T" ? "t" : "ct"] === DATA.team ? " mine" : ""}">` +
+      `<span class="kfa" style="color:${SIDE_COL[k.bys] || "#ddd"}">${esc(k.by || "world")}</span>` +
+      `<span class="kmid">${iconHtml}${flagHtml}</span>` +
+      `<span class="kfw" style="color:${SIDE_COL[k.whos] || "#ddd"}">${esc(k.who || "?")}</span></div>`;
+    }).join("");
   }
 
   document.getElementById("rpTime").textContent = `${mmss(t)} / ${mmss(RP.dur)}`;
